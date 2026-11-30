@@ -6,3 +6,8 @@ rust-version = "1.85"
 description = "Alice provisioning and deployment tool"
 license = "Apache-2.0"
 repository = "https://github.com/hxrmonlka/ein"
+
+[dependencies]
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
