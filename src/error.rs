@@ -2,7 +2,7 @@ use crate::logging::LogError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EinError {
-    #[error("diagnostics initialization failed: {0}")]
+    #[error("{0}")]
     Logging(#[from] LogError),
 }
 
@@ -16,6 +16,8 @@ impl EinError {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
+
     use super::*;
 
     fn logging_error() -> EinError {
@@ -34,9 +36,10 @@ mod tests {
         let error = EinError::Logging(LogError::Filter {
             message: "bad".into(),
         });
+        assert_eq!(error.to_string(), "invalid log filter: bad");
         assert_eq!(
-            error.to_string(),
-            "diagnostics initialization failed: invalid log filter: bad"
+            error.source().map(|source| source.to_string()),
+            Some("invalid log filter: bad".to_string())
         );
     }
 }
