@@ -1,0 +1,509 @@
+use std::fmt;
+
+use thiserror::Error;
+
+use super::approval::{ApprovalReason, ApprovalRequirement};
+use super::host::HostIdentity;
+use super::stage::{
+    Stage, StageKind, StageResult, StageStatus, StageTransitionError, VerificationResult,
+};
+use super::storage::StoragePreparationPlan;
+use super::target::{DeploymentMode, DeploymentTarget};
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PlanError {
+    #[error("deployment mode {mode} does not match target {target}")]
+    ModeMismatch {
+        mode: DeploymentMode,
+        target: DeploymentTarget,
+    },
+    #[error("{target} plans must not include storage preparation")]
+    StorageNotAllowed { target: DeploymentTarget },
+    #[error("plans that prepare storage require approval for storage destruction")]
+    ApprovalRequired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeploymentPlan {
+    host: HostIdentity,
+    target: DeploymentTarget,
+    mode: DeploymentMode,
+    approval: ApprovalRequirement,
+    storage: Option<StoragePreparationPlan>,
+    stages: Vec<StageKind>,
+}
+
+impl DeploymentPlan {
+    pub fn new(
+        host: HostIdentity,
+        target: DeploymentTarget,
+        mode: DeploymentMode,
+        approval: ApprovalRequirement,
+        storage: Option<StoragePreparationPlan>,
+    ) -> Result<Self, PlanError> {
+        if !mode.is_compatible_with(&target) {
+            return Err(PlanError::ModeMismatch { mode, target });
+        }
+        if storage.is_some() && target != DeploymentTarget::NixosFreshInstall {
+            return Err(PlanError::StorageNotAllowed { target });
+        }
+        if storage.is_some()
+            && approval != ApprovalRequirement::Required(ApprovalReason::StorageDestruction)
+        {
+            return Err(PlanError::ApprovalRequired);
+        }
+
+        let mut stages = Vec::new();
+        if storage.is_some() {
+            stages.push(StageKind::PrepareStorage);
+        }
+        stages.push(match target {
+            DeploymentTarget::NixosFreshInstall => StageKind::InstallNixos,
+            DeploymentTarget::NixosExistingAdoption => StageKind::AdoptNixos,
+            DeploymentTarget::HomeManagerStandalone => StageKind::ActivateHomeManager,
+        });
+
+        Ok(Self {
+            host,
+            target,
+            mode,
+            approval,
+            storage,
+            stages,
+        })
+    }
+
+    pub const fn host(&self) -> &HostIdentity {
+        &self.host
+    }
+
+    pub const fn target(&self) -> DeploymentTarget {
+        self.target
+    }
+
+    pub const fn mode(&self) -> DeploymentMode {
+        self.mode
+    }
+
+    pub const fn approval(&self) -> ApprovalRequirement {
+        self.approval
+    }
+
+    pub const fn storage(&self) -> Option<&StoragePreparationPlan> {
+        self.storage.as_ref()
+    }
+
+    pub fn stages(&self) -> &[StageKind] {
+        &self.stages
+    }
+
+    pub fn into_progress(self) -> PlanProgress {
+        PlanProgress::from_plan(&self)
+    }
+}
+
+impl fmt::Display for DeploymentPlan {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{}: {} ({})",
+            self.host.name(),
+            self.target,
+            self.mode
+        )
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PlanProgressError {
+    #[error("stage index {index} is out of range")]
+    OutOfRange { index: usize },
+    #[error("stage {index} cannot begin while stage {blocked} is {status}")]
+    Blocked {
+        index: usize,
+        blocked: usize,
+        status: StageStatus,
+    },
+    #[error(transparent)]
+    Stage(#[from] StageTransitionError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanProgress {
+    stages: Vec<Stage>,
+}
+
+impl PlanProgress {
+    pub fn from_plan(plan: &DeploymentPlan) -> Self {
+        Self {
+            stages: plan.stages().iter().map(|kind| Stage::new(*kind)).collect(),
+        }
+    }
+
+    pub fn stages(&self) -> &[Stage] {
+        &self.stages
+    }
+
+    pub fn stage(&self, index: usize) -> Option<&Stage> {
+        self.stages.get(index)
+    }
+
+    pub fn next_pending(&self) -> Option<usize> {
+        self.stages
+            .iter()
+            .position(|stage| stage.status() == StageStatus::NotStarted)
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.stages
+            .iter()
+            .all(|stage| stage.status() == StageStatus::Completed)
+    }
+
+    pub fn begin(&mut self, index: usize) -> Result<(), PlanProgressError> {
+        if index >= self.stages.len() {
+            return Err(PlanProgressError::OutOfRange { index });
+        }
+        for (blocked, prior) in self.stages[..index].iter().enumerate() {
+            if prior.status() != StageStatus::Completed {
+                return Err(PlanProgressError::Blocked {
+                    index,
+                    blocked,
+                    status: prior.status(),
+                });
+            }
+        }
+        self.stages[index].begin()?;
+        Ok(())
+    }
+
+    pub fn record_result(
+        &mut self,
+        index: usize,
+        result: StageResult,
+    ) -> Result<(), PlanProgressError> {
+        if index >= self.stages.len() {
+            return Err(PlanProgressError::OutOfRange { index });
+        }
+        self.stages[index].record(result)?;
+        Ok(())
+    }
+
+    pub fn record_verification(
+        &mut self,
+        index: usize,
+        verification: VerificationResult,
+    ) -> Result<(), PlanProgressError> {
+        if index >= self.stages.len() {
+            return Err(PlanProgressError::OutOfRange { index });
+        }
+        self.stages[index].record_verification(verification)?;
+        Ok(())
+    }
+
+    pub fn complete(&mut self, index: usize) -> Result<(), PlanProgressError> {
+        if index >= self.stages.len() {
+            return Err(PlanProgressError::OutOfRange { index });
+        }
+        self.stages[index].complete()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::host::HostName;
+    use super::super::storage::{
+        ByteSize, DevicePath, FilesystemKind, FilesystemLabel, PartitionNumber, PartitionPlan,
+        PlannedFilesystem,
+    };
+    use super::*;
+
+    fn host() -> HostIdentity {
+        HostIdentity::new(HostName::try_from("ekpyrosis").unwrap())
+    }
+
+    fn esp_partition() -> PartitionPlan {
+        PartitionPlan::new(
+            PartitionNumber::try_from(1).unwrap(),
+            Some(ByteSize::try_from(1_073_741_824).unwrap()),
+            None,
+            Some(PlannedFilesystem::new(
+                FilesystemKind::Vfat,
+                Some(FilesystemLabel::try_from("ESP").unwrap()),
+                None,
+            )),
+        )
+    }
+
+    fn root_partition() -> PartitionPlan {
+        PartitionPlan::new(
+            PartitionNumber::try_from(2).unwrap(),
+            None,
+            None,
+            Some(PlannedFilesystem::new(
+                FilesystemKind::Ext4,
+                Some(FilesystemLabel::try_from("nixos").unwrap()),
+                None,
+            )),
+        )
+    }
+
+    fn storage_plan() -> StoragePreparationPlan {
+        StoragePreparationPlan::new(
+            DevicePath::try_from("/dev/nvme0n1").unwrap(),
+            vec![esp_partition(), root_partition()],
+        )
+        .unwrap()
+    }
+
+    fn fresh_plan_with_storage() -> DeploymentPlan {
+        DeploymentPlan::new(
+            host(),
+            DeploymentTarget::NixosFreshInstall,
+            DeploymentMode::Install,
+            ApprovalRequirement::Required(ApprovalReason::StorageDestruction),
+            Some(storage_plan()),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn fresh_install_with_storage_prepares_storage_first() {
+        let plan = fresh_plan_with_storage();
+        assert_eq!(
+            plan.stages(),
+            &[StageKind::PrepareStorage, StageKind::InstallNixos]
+        );
+        assert_eq!(plan.target(), DeploymentTarget::NixosFreshInstall);
+        assert_eq!(plan.mode(), DeploymentMode::Install);
+        assert!(plan.storage().is_some());
+        assert_eq!(
+            plan.approval(),
+            ApprovalRequirement::Required(ApprovalReason::StorageDestruction)
+        );
+    }
+
+    #[test]
+    fn fresh_install_without_storage_has_one_stage() {
+        let plan = DeploymentPlan::new(
+            host(),
+            DeploymentTarget::NixosFreshInstall,
+            DeploymentMode::Install,
+            ApprovalRequirement::NotRequired,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.stages(), &[StageKind::InstallNixos]);
+        assert!(plan.storage().is_none());
+    }
+
+    #[test]
+    fn adoption_plans_have_a_single_adoption_stage() {
+        let plan = DeploymentPlan::new(
+            host(),
+            DeploymentTarget::NixosExistingAdoption,
+            DeploymentMode::Adopt,
+            ApprovalRequirement::NotRequired,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.stages(), &[StageKind::AdoptNixos]);
+    }
+
+    #[test]
+    fn home_manager_plans_have_a_single_activation_stage() {
+        let plan = DeploymentPlan::new(
+            host(),
+            DeploymentTarget::HomeManagerStandalone,
+            DeploymentMode::Activate,
+            ApprovalRequirement::NotRequired,
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.stages(), &[StageKind::ActivateHomeManager]);
+    }
+
+    #[test]
+    fn mismatched_modes_are_rejected() {
+        let combinations = [
+            (
+                DeploymentMode::Install,
+                DeploymentTarget::NixosExistingAdoption,
+            ),
+            (
+                DeploymentMode::Install,
+                DeploymentTarget::HomeManagerStandalone,
+            ),
+            (DeploymentMode::Adopt, DeploymentTarget::NixosFreshInstall),
+            (
+                DeploymentMode::Adopt,
+                DeploymentTarget::HomeManagerStandalone,
+            ),
+            (
+                DeploymentMode::Activate,
+                DeploymentTarget::NixosFreshInstall,
+            ),
+            (
+                DeploymentMode::Activate,
+                DeploymentTarget::NixosExistingAdoption,
+            ),
+        ];
+        for (mode, target) in combinations {
+            assert_eq!(
+                DeploymentPlan::new(host(), target, mode, ApprovalRequirement::NotRequired, None),
+                Err(PlanError::ModeMismatch { mode, target }),
+                "{mode} against {target}"
+            );
+        }
+    }
+
+    #[test]
+    fn storage_preparation_is_rejected_outside_fresh_install() {
+        assert_eq!(
+            DeploymentPlan::new(
+                host(),
+                DeploymentTarget::NixosExistingAdoption,
+                DeploymentMode::Adopt,
+                ApprovalRequirement::NotRequired,
+                Some(storage_plan()),
+            ),
+            Err(PlanError::StorageNotAllowed {
+                target: DeploymentTarget::NixosExistingAdoption
+            })
+        );
+        assert_eq!(
+            DeploymentPlan::new(
+                host(),
+                DeploymentTarget::HomeManagerStandalone,
+                DeploymentMode::Activate,
+                ApprovalRequirement::NotRequired,
+                Some(storage_plan()),
+            ),
+            Err(PlanError::StorageNotAllowed {
+                target: DeploymentTarget::HomeManagerStandalone
+            })
+        );
+    }
+
+    #[test]
+    fn storage_preparation_requires_approval() {
+        assert_eq!(
+            DeploymentPlan::new(
+                host(),
+                DeploymentTarget::NixosFreshInstall,
+                DeploymentMode::Install,
+                ApprovalRequirement::NotRequired,
+                Some(storage_plan()),
+            ),
+            Err(PlanError::ApprovalRequired)
+        );
+        assert_eq!(
+            DeploymentPlan::new(
+                host(),
+                DeploymentTarget::NixosFreshInstall,
+                DeploymentMode::Install,
+                ApprovalRequirement::Required(ApprovalReason::SystemChange),
+                Some(storage_plan()),
+            ),
+            Err(PlanError::ApprovalRequired)
+        );
+    }
+
+    #[test]
+    fn plan_display_names_host_target_and_mode() {
+        assert_eq!(
+            fresh_plan_with_storage().to_string(),
+            "ekpyrosis: nixos-fresh-install (install)"
+        );
+    }
+
+    #[test]
+    fn progress_runs_stages_in_order_to_completion() {
+        let mut progress = fresh_plan_with_storage().into_progress();
+        assert_eq!(progress.stages().len(), 2);
+        assert_eq!(progress.next_pending(), Some(0));
+        assert!(!progress.is_complete());
+
+        progress.begin(0).unwrap();
+        assert_eq!(progress.stage(0).unwrap().status(), StageStatus::Running);
+        progress.record_result(0, StageResult::Success).unwrap();
+        progress
+            .record_verification(0, VerificationResult::Passed)
+            .unwrap();
+        progress.complete(0).unwrap();
+        assert_eq!(progress.stage(0).unwrap().status(), StageStatus::Completed);
+        assert_eq!(progress.next_pending(), Some(1));
+
+        progress.begin(1).unwrap();
+        progress.record_result(1, StageResult::Success).unwrap();
+        progress
+            .record_verification(1, VerificationResult::Passed)
+            .unwrap();
+        progress.complete(1).unwrap();
+
+        assert!(progress.is_complete());
+        assert_eq!(progress.next_pending(), None);
+    }
+
+    #[test]
+    fn progress_rejects_out_of_order_begin() {
+        let mut progress = fresh_plan_with_storage().into_progress();
+        assert_eq!(
+            progress.begin(1),
+            Err(PlanProgressError::Blocked {
+                index: 1,
+                blocked: 0,
+                status: StageStatus::NotStarted
+            })
+        );
+
+        progress.begin(0).unwrap();
+        assert_eq!(
+            progress.begin(1),
+            Err(PlanProgressError::Blocked {
+                index: 1,
+                blocked: 0,
+                status: StageStatus::Running
+            })
+        );
+    }
+
+    #[test]
+    fn progress_rejects_out_of_range_indexes() {
+        let mut progress = fresh_plan_with_storage().into_progress();
+        assert_eq!(
+            progress.begin(2),
+            Err(PlanProgressError::OutOfRange { index: 2 })
+        );
+        assert_eq!(
+            progress.record_result(7, StageResult::Success),
+            Err(PlanProgressError::OutOfRange { index: 7 })
+        );
+        assert_eq!(
+            progress.record_verification(7, VerificationResult::Passed),
+            Err(PlanProgressError::OutOfRange { index: 7 })
+        );
+        assert_eq!(
+            progress.complete(7),
+            Err(PlanProgressError::OutOfRange { index: 7 })
+        );
+    }
+
+    #[test]
+    fn progress_delegates_stage_transition_rules() {
+        let mut progress = fresh_plan_with_storage().into_progress();
+        assert_eq!(
+            progress.record_result(0, StageResult::Success),
+            Err(PlanProgressError::Stage(StageTransitionError::Record(
+                StageStatus::NotStarted
+            )))
+        );
+        assert_eq!(
+            progress.complete(0),
+            Err(PlanProgressError::Stage(StageTransitionError::Complete(
+                StageStatus::NotStarted
+            )))
+        );
+    }
+}
