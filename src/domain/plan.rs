@@ -239,8 +239,7 @@ impl PlanProgress {
 mod tests {
     use super::super::host::HostName;
     use super::super::storage::{
-        ByteSize, DevicePath, FilesystemKind, FilesystemLabel, PartitionNumber, PartitionPlan,
-        PlannedFilesystem,
+        ByteSize, DevicePath, FilesystemKind, PartitionNumber, PartitionPlan, PlannedFilesystem,
     };
     use super::*;
 
@@ -254,11 +253,7 @@ mod tests {
             Some(ByteSize::try_from(1_073_741_824).unwrap()),
             None,
             None,
-            Some(PlannedFilesystem::new(
-                FilesystemKind::Vfat,
-                Some(FilesystemLabel::try_from("ESP").unwrap()),
-                None,
-            )),
+            Some(PlannedFilesystem::new(FilesystemKind::Vfat, Some("ESP"), None).unwrap()),
         )
     }
 
@@ -268,11 +263,7 @@ mod tests {
             None,
             None,
             None,
-            Some(PlannedFilesystem::new(
-                FilesystemKind::Ext4,
-                Some(FilesystemLabel::try_from("nixos").unwrap()),
-                None,
-            )),
+            Some(PlannedFilesystem::new(FilesystemKind::Ext4, Some("nixos"), None).unwrap()),
         )
     }
 

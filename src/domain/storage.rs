@@ -3,7 +3,6 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub const MAX_LABEL_LENGTH: usize = 64;
 pub const MAX_PARTITION_LABEL_LENGTH: usize = 36;
 
 fn validate_uuid(value: &str) -> Result<String, UuidError> {
@@ -41,13 +40,20 @@ pub enum UuidError {
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
-pub enum LabelError {
-    #[error("label is empty")]
+pub enum FilesystemLabelError {
+    #[error("filesystem label is empty")]
     Empty,
-    #[error("label exceeds {MAX_LABEL_LENGTH} characters")]
-    TooLong,
-    #[error("label contains a control character")]
-    ControlCharacter,
+    #[error("{kind} label is {actual_bytes} bytes, exceeding the {limit_bytes}-byte limit")]
+    TooLong {
+        kind: FilesystemKind,
+        limit_bytes: usize,
+        actual_bytes: usize,
+    },
+    #[error("{kind} label cannot contain the character {character:?}")]
+    InvalidCharacter {
+        kind: FilesystemKind,
+        character: char,
+    },
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -112,15 +118,59 @@ pub enum StoragePlanError {
     Unordered { previous: u8, next: u8 },
 }
 
-fn validate_label(value: &str) -> Result<(), LabelError> {
+/// Characters that dosfstools' mkfs.fat refuses in a volume label
+/// (validate_volume_label in src/common.c).
+const VFAT_FORBIDDEN_LABEL_CHARACTERS: [char; 16] = [
+    '"', '*', '+', ',', '.', '/', ':', ';', '<', '=', '>', '?', '[', '\\', ']', '|',
+];
+
+fn validate_filesystem_label(
+    kind: FilesystemKind,
+    value: &str,
+) -> Result<(), FilesystemLabelError> {
     if value.is_empty() {
-        return Err(LabelError::Empty);
+        return Err(FilesystemLabelError::Empty);
     }
-    if value.chars().count() > MAX_LABEL_LENGTH {
-        return Err(LabelError::TooLong);
-    }
-    if value.chars().any(char::is_control) {
-        return Err(LabelError::ControlCharacter);
+    match kind {
+        FilesystemKind::Vfat => {
+            if let Some(character) = value
+                .chars()
+                .find(|character| !character.is_ascii() || character.is_control())
+            {
+                return Err(FilesystemLabelError::InvalidCharacter { kind, character });
+            }
+            if value.len() > kind.label_limit_bytes() {
+                return Err(FilesystemLabelError::TooLong {
+                    kind,
+                    limit_bytes: kind.label_limit_bytes(),
+                    actual_bytes: value.len(),
+                });
+            }
+            if let Some(character) = value
+                .chars()
+                .find(|character| VFAT_FORBIDDEN_LABEL_CHARACTERS.contains(character))
+            {
+                return Err(FilesystemLabelError::InvalidCharacter { kind, character });
+            }
+            if value.starts_with(' ') {
+                return Err(FilesystemLabelError::InvalidCharacter {
+                    kind,
+                    character: ' ',
+                });
+            }
+        }
+        FilesystemKind::Ext4 | FilesystemKind::Btrfs => {
+            if let Some(character) = value.chars().find(|character| character.is_control()) {
+                return Err(FilesystemLabelError::InvalidCharacter { kind, character });
+            }
+            if value.len() > kind.label_limit_bytes() {
+                return Err(FilesystemLabelError::TooLong {
+                    kind,
+                    limit_bytes: kind.label_limit_bytes(),
+                    actual_bytes: value.len(),
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -549,31 +599,19 @@ impl fmt::Display for PartitionUuid {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
+/// A filesystem label validated against the rules of a specific
+/// [`FilesystemKind`]. A label without its kind cannot be constructed:
+/// limits and accepted characters differ per filesystem, so validation
+/// happens through [`FilesystemLabel::new`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(into = "String")]
 pub struct FilesystemLabel(String);
 
 impl FilesystemLabel {
-    fn validate(value: &str) -> Result<(), LabelError> {
-        validate_label(value)
-    }
-}
-
-impl TryFrom<&str> for FilesystemLabel {
-    type Error = LabelError;
-
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::validate(value)?;
+    /// Creates a label accepted by the mkfs utility of `kind`.
+    pub fn new(kind: FilesystemKind, value: &str) -> Result<Self, FilesystemLabelError> {
+        validate_filesystem_label(kind, value)?;
         Ok(Self(value.to_owned()))
-    }
-}
-
-impl TryFrom<String> for FilesystemLabel {
-    type Error = LabelError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::validate(&value)?;
-        Ok(Self(value))
     }
 }
 
@@ -657,6 +695,22 @@ impl FilesystemKind {
             Self::Vfat => "vfat",
         }
     }
+
+    /// Maximum label size accepted by the mkfs utility of this kind.
+    ///
+    /// ext4 keeps the label in a fixed 16-byte superblock field
+    /// (s_volume_name; e2label(8) and tune2fs(8) document it as
+    /// "16 characters" and would truncate longer input). btrfs accepts
+    /// labels of less than 256 bytes without newline characters
+    /// (mkfs.btrfs(8)). vfat stores 11 characters; dosfstools only
+    /// accepts ASCII input, so characters and bytes coincide there.
+    pub const fn label_limit_bytes(&self) -> usize {
+        match self {
+            Self::Ext4 => 16,
+            Self::Btrfs => 255,
+            Self::Vfat => 11,
+        }
+    }
 }
 
 impl fmt::Display for FilesystemKind {
@@ -666,6 +720,7 @@ impl fmt::Display for FilesystemKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "PlannedFilesystemData")]
 pub struct PlannedFilesystem {
     kind: FilesystemKind,
     label: Option<FilesystemLabel>,
@@ -675,10 +730,14 @@ pub struct PlannedFilesystem {
 impl PlannedFilesystem {
     pub fn new(
         kind: FilesystemKind,
-        label: Option<FilesystemLabel>,
+        label: Option<&str>,
         uuid: Option<FilesystemUuid>,
-    ) -> Self {
-        Self { kind, label, uuid }
+    ) -> Result<Self, FilesystemLabelError> {
+        let label = match label {
+            Some(value) => Some(FilesystemLabel::new(kind, value)?),
+            None => None,
+        };
+        Ok(Self { kind, label, uuid })
     }
 
     pub const fn kind(&self) -> FilesystemKind {
@@ -691,6 +750,22 @@ impl PlannedFilesystem {
 
     pub const fn uuid(&self) -> Option<&FilesystemUuid> {
         self.uuid.as_ref()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlannedFilesystemData {
+    kind: FilesystemKind,
+    label: Option<String>,
+    uuid: Option<FilesystemUuid>,
+}
+
+impl TryFrom<PlannedFilesystemData> for PlannedFilesystem {
+    type Error = FilesystemLabelError;
+
+    fn try_from(value: PlannedFilesystemData) -> Result<Self, Self::Error> {
+        Self::new(value.kind, value.label.as_deref(), value.uuid)
     }
 }
 
@@ -1032,23 +1107,150 @@ mod tests {
     }
 
     #[test]
-    fn accepts_labels() {
-        assert_eq!(FilesystemLabel::try_from("ESP").unwrap().as_ref(), "ESP");
+    fn accepts_labels_per_filesystem_kind() {
+        assert_eq!(
+            FilesystemLabel::new(FilesystemKind::Vfat, "ESP")
+                .unwrap()
+                .as_ref(),
+            "ESP"
+        );
+        assert_eq!(
+            FilesystemLabel::new(FilesystemKind::Ext4, "nixos")
+                .unwrap()
+                .as_ref(),
+            "nixos"
+        );
+        assert_eq!(
+            FilesystemLabel::new(FilesystemKind::Btrfs, "root fs")
+                .unwrap()
+                .as_ref(),
+            "root fs"
+        );
+        assert_eq!(
+            FilesystemLabel::new(FilesystemKind::Vfat, "NO NAME")
+                .unwrap()
+                .as_ref(),
+            "NO NAME"
+        );
         assert_eq!(
             PartitionLabel::try_from("nixos-root").unwrap().as_ref(),
             "nixos-root"
-        );
-        assert_eq!(
-            FilesystemLabel::try_from("root fs").unwrap().as_ref(),
-            "root fs"
         );
         let exact = "a".repeat(MAX_PARTITION_LABEL_LENGTH);
         assert!(PartitionLabel::try_from(exact.as_str()).is_ok());
     }
 
     #[test]
+    fn rejects_empty_filesystem_labels() {
+        for kind in [
+            FilesystemKind::Ext4,
+            FilesystemKind::Btrfs,
+            FilesystemKind::Vfat,
+        ] {
+            assert_eq!(
+                FilesystemLabel::new(kind, ""),
+                Err(FilesystemLabelError::Empty)
+            );
+        }
+    }
+
+    #[test]
+    fn ext4_labels_fit_the_superblock_field() {
+        let limit = FilesystemKind::Ext4.label_limit_bytes();
+        assert!(FilesystemLabel::new(FilesystemKind::Ext4, &"a".repeat(limit)).is_ok());
+        assert_eq!(
+            FilesystemLabel::new(FilesystemKind::Ext4, &"a".repeat(limit + 1)),
+            Err(FilesystemLabelError::TooLong {
+                kind: FilesystemKind::Ext4,
+                limit_bytes: limit,
+                actual_bytes: limit + 1,
+            })
+        );
+        // Multibyte input is measured in bytes: eight two-byte characters
+        // fill the field, nine do not fit.
+        let max_multibyte = "ä".repeat(limit / 2);
+        assert!(FilesystemLabel::new(FilesystemKind::Ext4, &max_multibyte).is_ok());
+        let over_multibyte = "ä".repeat(limit / 2 + 1);
+        assert!(matches!(
+            FilesystemLabel::new(FilesystemKind::Ext4, &over_multibyte),
+            Err(FilesystemLabelError::TooLong { .. })
+        ));
+        assert_eq!(
+            FilesystemLabel::new(FilesystemKind::Ext4, "bad\nlabel"),
+            Err(FilesystemLabelError::InvalidCharacter {
+                kind: FilesystemKind::Ext4,
+                character: '\n',
+            })
+        );
+    }
+
+    #[test]
+    fn btrfs_labels_stay_under_256_bytes_without_newlines() {
+        let limit = FilesystemKind::Btrfs.label_limit_bytes();
+        assert!(FilesystemLabel::new(FilesystemKind::Btrfs, &"a".repeat(limit)).is_ok());
+        assert_eq!(
+            FilesystemLabel::new(FilesystemKind::Btrfs, &"a".repeat(limit + 1)),
+            Err(FilesystemLabelError::TooLong {
+                kind: FilesystemKind::Btrfs,
+                limit_bytes: limit,
+                actual_bytes: limit + 1,
+            })
+        );
+        let max_multibyte = "ä".repeat(limit / 2);
+        assert!(FilesystemLabel::new(FilesystemKind::Btrfs, &max_multibyte).is_ok());
+        assert_eq!(
+            FilesystemLabel::new(FilesystemKind::Btrfs, "with\nnewline"),
+            Err(FilesystemLabelError::InvalidCharacter {
+                kind: FilesystemKind::Btrfs,
+                character: '\n',
+            })
+        );
+    }
+
+    #[test]
+    fn vfat_labels_follow_the_dosfstools_rules() {
+        let limit = FilesystemKind::Vfat.label_limit_bytes();
+        assert!(FilesystemLabel::new(FilesystemKind::Vfat, &"a".repeat(limit)).is_ok());
+        assert_eq!(
+            FilesystemLabel::new(FilesystemKind::Vfat, &"a".repeat(limit + 1)),
+            Err(FilesystemLabelError::TooLong {
+                kind: FilesystemKind::Vfat,
+                limit_bytes: limit,
+                actual_bytes: limit + 1,
+            })
+        );
+        for character in [
+            '"', '*', '+', ',', '.', '/', ':', ';', '<', '=', '>', '?', '[', '\\', ']', '|',
+        ] {
+            let label = format!("a{character}b");
+            assert_eq!(
+                FilesystemLabel::new(FilesystemKind::Vfat, &label),
+                Err(FilesystemLabelError::InvalidCharacter {
+                    kind: FilesystemKind::Vfat,
+                    character,
+                }),
+                "{character}"
+            );
+        }
+        assert_eq!(
+            FilesystemLabel::new(FilesystemKind::Vfat, " leading"),
+            Err(FilesystemLabelError::InvalidCharacter {
+                kind: FilesystemKind::Vfat,
+                character: ' ',
+            })
+        );
+        assert!(matches!(
+            FilesystemLabel::new(FilesystemKind::Vfat, "bad\ncontrol"),
+            Err(FilesystemLabelError::InvalidCharacter { .. })
+        ));
+        assert!(matches!(
+            FilesystemLabel::new(FilesystemKind::Vfat, "mismatché"),
+            Err(FilesystemLabelError::InvalidCharacter { .. })
+        ));
+    }
+
+    #[test]
     fn partition_labels_keep_their_own_rules() {
-        assert_eq!(FilesystemLabel::try_from(""), Err(LabelError::Empty));
         assert_eq!(
             PartitionLabel::try_from("bad\nlabel"),
             Err(PartitionLabelError::ControlCharacter)
@@ -1134,11 +1336,14 @@ mod tests {
             Some(ByteSize::try_from(2_147_483_648).unwrap()),
             Some(PartitionUuid::try_from("c6d9e55b-2d3a-4a4e-9b1f-2f9d6b1f1a01").unwrap()),
             Some(PartitionLabel::try_from("nixos-root").unwrap()),
-            Some(PlannedFilesystem::new(
-                FilesystemKind::Ext4,
-                Some(FilesystemLabel::try_from("nixos").unwrap()),
-                Some(uuid("123e4567-e89b-12d3-a456-426614174000")),
-            )),
+            Some(
+                PlannedFilesystem::new(
+                    FilesystemKind::Ext4,
+                    Some("nixos"),
+                    Some(uuid("123e4567-e89b-12d3-a456-426614174000")),
+                )
+                .unwrap(),
+            ),
         );
         let value = serde_json::to_value(&plan).unwrap();
         let restored: PartitionPlan = serde_json::from_value(value).unwrap();
@@ -1167,6 +1372,34 @@ mod tests {
     }
 
     #[test]
+    fn planned_filesystem_deserializes_through_kind_validation() {
+        let filesystem = PlannedFilesystem::new(FilesystemKind::Vfat, Some("ESP"), None).unwrap();
+        let value = serde_json::to_value(&filesystem).unwrap();
+        let restored: PlannedFilesystem = serde_json::from_value(value).unwrap();
+        assert_eq!(restored, filesystem);
+
+        let overlong = serde_json::json!({
+            "kind": "ext4",
+            "label": "a".repeat(FilesystemKind::Ext4.label_limit_bytes() + 1),
+            "uuid": null,
+        });
+        assert!(serde_json::from_value::<PlannedFilesystem>(overlong).is_err());
+        let unknown = serde_json::json!({
+            "kind": "ext4",
+            "label": "nixos",
+            "uuid": null,
+            "extra": 1,
+        });
+        assert!(serde_json::from_value::<PlannedFilesystem>(unknown).is_err());
+        let vfat_forbidden = serde_json::json!({
+            "kind": "vfat",
+            "label": "esp*",
+            "uuid": null,
+        });
+        assert!(serde_json::from_value::<PlannedFilesystem>(vfat_forbidden).is_err());
+    }
+
+    #[test]
     fn filesystem_kinds_are_stable() {
         assert_eq!(FilesystemKind::Ext4.as_str(), "ext4");
         assert_eq!(FilesystemKind::Btrfs.as_str(), "btrfs");
@@ -1177,14 +1410,15 @@ mod tests {
     fn plans_keep_filesystem_identity_distinct() {
         let filesystem = PlannedFilesystem::new(
             FilesystemKind::Vfat,
-            Some(FilesystemLabel::try_from("ESP").unwrap()),
+            Some("ESP"),
             Some(uuid("c6d9e55b-2d3a-4a4e-9b1f-2f9d6b1f1a01")),
-        );
+        )
+        .unwrap();
         assert_eq!(filesystem.kind(), FilesystemKind::Vfat);
         assert_eq!(filesystem.label().map(AsRef::as_ref), Some("ESP"));
         assert!(filesystem.uuid().is_some());
 
-        let bare = PlannedFilesystem::new(FilesystemKind::Ext4, None, None);
+        let bare = PlannedFilesystem::new(FilesystemKind::Ext4, None, None).unwrap();
         assert_eq!(bare.kind(), FilesystemKind::Ext4);
         assert!(bare.label().is_none());
         assert!(bare.uuid().is_none());
@@ -1259,22 +1493,14 @@ mod tests {
             Some(ByteSize::try_from(1_073_741_824).unwrap()),
             None,
             None,
-            Some(PlannedFilesystem::new(
-                FilesystemKind::Vfat,
-                Some(FilesystemLabel::try_from("ESP").unwrap()),
-                None,
-            )),
+            Some(PlannedFilesystem::new(FilesystemKind::Vfat, Some("ESP"), None).unwrap()),
         );
         let root = PartitionPlan::new(
             PartitionNumber::try_from(2).unwrap(),
             None,
             None,
             None,
-            Some(PlannedFilesystem::new(
-                FilesystemKind::Ext4,
-                Some(FilesystemLabel::try_from("nixos").unwrap()),
-                None,
-            )),
+            Some(PlannedFilesystem::new(FilesystemKind::Ext4, Some("nixos"), None).unwrap()),
         );
         let plan = StoragePreparationPlan::new(device, vec![esp, root]).unwrap();
         assert_eq!(plan.device().as_ref(), "/dev/nvme0n1");

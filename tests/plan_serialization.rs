@@ -5,8 +5,8 @@ use ein::domain::host::{HostIdentity, HostName};
 use ein::domain::plan::DeploymentPlan;
 use ein::domain::stage::StageKind;
 use ein::domain::storage::{
-    ByteSize, DevicePath, FilesystemKind, FilesystemLabel, PartitionNumber, PartitionPlan,
-    PlannedFilesystem, StoragePreparationPlan,
+    ByteSize, DevicePath, FilesystemKind, PartitionNumber, PartitionPlan, PlannedFilesystem,
+    StoragePreparationPlan,
 };
 use ein::domain::target::{DeploymentMode, DeploymentTarget};
 
@@ -20,22 +20,14 @@ fn storage_plan() -> StoragePreparationPlan {
         Some(ByteSize::try_from(1_073_741_824).unwrap()),
         None,
         None,
-        Some(PlannedFilesystem::new(
-            FilesystemKind::Vfat,
-            Some(FilesystemLabel::try_from("ESP").unwrap()),
-            None,
-        )),
+        Some(PlannedFilesystem::new(FilesystemKind::Vfat, Some("ESP"), None).unwrap()),
     );
     let root = PartitionPlan::new(
         PartitionNumber::try_from(2).unwrap(),
         None,
         None,
         None,
-        Some(PlannedFilesystem::new(
-            FilesystemKind::Ext4,
-            Some(FilesystemLabel::try_from("nixos").unwrap()),
-            None,
-        )),
+        Some(PlannedFilesystem::new(FilesystemKind::Ext4, Some("nixos"), None).unwrap()),
     );
     StoragePreparationPlan::new(
         DevicePath::try_from("/dev/nvme0n1").unwrap(),
