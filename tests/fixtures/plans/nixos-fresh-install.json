@@ -1,0 +1,39 @@
+{
+  "host": {
+    "name": "ekpyrosis"
+  },
+  "target": "nixos-fresh-install",
+  "mode": "install",
+  "approval": {
+    "required": "storage-destruction"
+  },
+  "storage": {
+    "device": "/dev/nvme0n1",
+    "partitions": [
+      {
+        "number": 1,
+        "size": 1073741824,
+        "label": null,
+        "filesystem": {
+          "kind": "vfat",
+          "label": "ESP",
+          "uuid": null
+        }
+      },
+      {
+        "number": 2,
+        "size": null,
+        "label": null,
+        "filesystem": {
+          "kind": "ext4",
+          "label": "nixos",
+          "uuid": null
+        }
+      }
+    ]
+  },
+  "stages": [
+    "prepare-storage",
+    "install-nixos"
+  ]
+}

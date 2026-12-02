@@ -1,5 +1,6 @@
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::approval::{ApprovalReason, ApprovalRequirement};
@@ -23,7 +24,8 @@ pub enum PlanError {
     ApprovalRequired,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "DeploymentPlanData")]
 pub struct DeploymentPlan {
     host: HostIdentity,
     target: DeploymentTarget,
@@ -99,6 +101,29 @@ impl DeploymentPlan {
 
     pub fn into_progress(self) -> PlanProgress {
         PlanProgress::from_plan(&self)
+    }
+}
+
+#[derive(Deserialize)]
+struct DeploymentPlanData {
+    host: HostIdentity,
+    target: DeploymentTarget,
+    mode: DeploymentMode,
+    approval: ApprovalRequirement,
+    storage: Option<StoragePreparationPlan>,
+}
+
+impl TryFrom<DeploymentPlanData> for DeploymentPlan {
+    type Error = PlanError;
+
+    fn try_from(value: DeploymentPlanData) -> Result<Self, Self::Error> {
+        Self::new(
+            value.host,
+            value.target,
+            value.mode,
+            value.approval,
+            value.storage,
+        )
     }
 }
 

@@ -1,5 +1,6 @@
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const MAX_LABEL_LENGTH: usize = 64;
@@ -117,7 +118,8 @@ fn validate_device_path(value: &str) -> Result<(), DevicePathError> {
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct DevicePath(String);
 
 impl DevicePath {
@@ -215,7 +217,8 @@ impl fmt::Display for PartitionPath {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
 pub struct PartitionNumber(u8);
 
 impl PartitionNumber {
@@ -235,13 +238,20 @@ impl TryFrom<u8> for PartitionNumber {
     }
 }
 
+impl From<PartitionNumber> for u8 {
+    fn from(value: PartitionNumber) -> Self {
+        value.0
+    }
+}
+
 impl fmt::Display for PartitionNumber {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}", self.0)
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u64", into = "u64")]
 pub struct ByteSize(u64);
 
 impl ByteSize {
@@ -261,7 +271,14 @@ impl TryFrom<u64> for ByteSize {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl From<ByteSize> for u64 {
+    fn from(value: ByteSize) -> Self {
+        value.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct FilesystemUuid(String);
 
 impl FilesystemUuid {
@@ -347,7 +364,8 @@ impl fmt::Display for PartitionUuid {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct FilesystemLabel(String);
 
 impl FilesystemLabel {
@@ -392,7 +410,8 @@ impl fmt::Display for FilesystemLabel {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct PartitionLabel(String);
 
 impl PartitionLabel {
@@ -437,7 +456,8 @@ impl fmt::Display for PartitionLabel {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum FilesystemKind {
     Ext4,
     Btrfs,
@@ -460,7 +480,7 @@ impl fmt::Display for FilesystemKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlannedFilesystem {
     kind: FilesystemKind,
     label: Option<FilesystemLabel>,
@@ -489,7 +509,7 @@ impl PlannedFilesystem {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartitionPlan {
     number: PartitionNumber,
     size: Option<ByteSize>,
@@ -529,7 +549,8 @@ impl PartitionPlan {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "StoragePreparationPlanData")]
 pub struct StoragePreparationPlan {
     device: DevicePath,
     partitions: Vec<PartitionPlan>,
@@ -559,6 +580,20 @@ impl StoragePreparationPlan {
 
     pub fn partitions(&self) -> &[PartitionPlan] {
         &self.partitions
+    }
+}
+
+#[derive(Deserialize)]
+struct StoragePreparationPlanData {
+    device: DevicePath,
+    partitions: Vec<PartitionPlan>,
+}
+
+impl TryFrom<StoragePreparationPlanData> for StoragePreparationPlan {
+    type Error = StoragePlanError;
+
+    fn try_from(value: StoragePreparationPlanData) -> Result<Self, Self::Error> {
+        Self::new(value.device, value.partitions)
     }
 }
 
