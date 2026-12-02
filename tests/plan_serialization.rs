@@ -19,6 +19,7 @@ fn storage_plan() -> StoragePreparationPlan {
         PartitionNumber::try_from(1).unwrap(),
         Some(ByteSize::try_from(1_073_741_824).unwrap()),
         None,
+        None,
         Some(PlannedFilesystem::new(
             FilesystemKind::Vfat,
             Some(FilesystemLabel::try_from("ESP").unwrap()),
@@ -27,6 +28,7 @@ fn storage_plan() -> StoragePreparationPlan {
     );
     let root = PartitionPlan::new(
         PartitionNumber::try_from(2).unwrap(),
+        None,
         None,
         None,
         Some(PlannedFilesystem::new(
@@ -130,6 +132,12 @@ fn fixture_plan_round_trips_without_loss() {
     assert_eq!(storage.partitions().len(), 2);
     assert_eq!(storage.partitions()[0].number().get(), 1);
     assert_eq!(storage.partitions()[0].size().unwrap().get(), 1_073_741_824);
+    assert_eq!(
+        storage.partitions()[0]
+            .part_uuid()
+            .map(AsRef::<str>::as_ref),
+        Some("c6d9e55b-2d3a-4a4e-9b1f-2f9d6b1f1a01")
+    );
     assert_eq!(
         storage.partitions()[0].filesystem().unwrap().kind(),
         FilesystemKind::Vfat

@@ -253,6 +253,7 @@ mod tests {
             PartitionNumber::try_from(1).unwrap(),
             Some(ByteSize::try_from(1_073_741_824).unwrap()),
             None,
+            None,
             Some(PlannedFilesystem::new(
                 FilesystemKind::Vfat,
                 Some(FilesystemLabel::try_from("ESP").unwrap()),
@@ -264,6 +265,7 @@ mod tests {
     fn root_partition() -> PartitionPlan {
         PartitionPlan::new(
             PartitionNumber::try_from(2).unwrap(),
+            None,
             None,
             None,
             Some(PlannedFilesystem::new(

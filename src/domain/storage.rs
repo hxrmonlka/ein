@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const MAX_LABEL_LENGTH: usize = 64;
+pub const MAX_PARTITION_LABEL_LENGTH: usize = 36;
 
 fn validate_uuid(value: &str) -> Result<String, UuidError> {
     if value.chars().count() != 36 {
@@ -50,11 +51,25 @@ pub enum LabelError {
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
+pub enum PartitionLabelError {
+    #[error("partition label is empty")]
+    Empty,
+    #[error("partition label exceeds {MAX_PARTITION_LABEL_LENGTH} characters")]
+    TooLong,
+    #[error("partition label contains a control character")]
+    ControlCharacter,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
 pub enum DevicePathError {
     #[error("device path must be absolute under /dev")]
     NotUnderDev,
     #[error("device path has no name under /dev")]
     EmptyName,
+    #[error("device path contains an empty path component")]
+    EmptyComponent,
+    #[error("device path contains the forbidden component {component:?}")]
+    ForbiddenComponent { component: String },
     #[error("device path contains invalid character {character:?} at position {position}")]
     InvalidCharacter { character: char, position: usize },
 }
@@ -63,8 +78,18 @@ pub enum DevicePathError {
 pub enum PartitionPathError {
     #[error(transparent)]
     Device(#[from] DevicePathError),
-    #[error("partition path must end with the partition number")]
+    #[error("partition path must end with a partition number")]
     MissingNumber,
+    #[error("partition numbers start at 1")]
+    Zero,
+    #[error("partition number must not have a leading zero")]
+    LeadingZero,
+    #[error("{name} is not a recognized partition device form")]
+    UnknownForm { name: String },
+    #[error("invalid PARTUUID reference {0:?}")]
+    InvalidPartUuid(String),
+    #[error("PARTLABEL references are limited to {MAX_PARTITION_LABEL_LENGTH} characters")]
+    PartLabelTooLong,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -100,13 +125,20 @@ fn validate_label(value: &str) -> Result<(), LabelError> {
     Ok(())
 }
 
-fn validate_device_path(value: &str) -> Result<(), DevicePathError> {
-    let Some(rest) = value.strip_prefix("/dev/") else {
-        return Err(DevicePathError::NotUnderDev);
-    };
-    if rest.is_empty() {
-        return Err(DevicePathError::EmptyName);
+fn validate_partition_label(value: &str) -> Result<(), PartitionLabelError> {
+    if value.is_empty() {
+        return Err(PartitionLabelError::Empty);
     }
+    if value.chars().count() > MAX_PARTITION_LABEL_LENGTH {
+        return Err(PartitionLabelError::TooLong);
+    }
+    if value.chars().any(char::is_control) {
+        return Err(PartitionLabelError::ControlCharacter);
+    }
+    Ok(())
+}
+
+fn validate_device_path(value: &str) -> Result<(), DevicePathError> {
     for (position, character) in value.chars().enumerate() {
         if character.is_whitespace() || character.is_control() {
             return Err(DevicePathError::InvalidCharacter {
@@ -115,7 +147,166 @@ fn validate_device_path(value: &str) -> Result<(), DevicePathError> {
             });
         }
     }
+    let Some(rest) = value.strip_prefix("/dev/") else {
+        return Err(DevicePathError::NotUnderDev);
+    };
+    if rest.is_empty() {
+        return Err(DevicePathError::EmptyName);
+    }
+    for component in rest.split('/') {
+        match component {
+            "" => return Err(DevicePathError::EmptyComponent),
+            "." | ".." => {
+                return Err(DevicePathError::ForbiddenComponent {
+                    component: component.to_owned(),
+                });
+            }
+            _ => {}
+        }
+    }
     Ok(())
+}
+
+fn is_device_index(value: &str) -> bool {
+    !value.is_empty()
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && (value == "0" || !value.starts_with('0'))
+}
+
+fn is_letter_partition_stem(stem: &str) -> bool {
+    ["sd", "vd", "hd"]
+        .iter()
+        .any(|prefix| match stem.strip_prefix(prefix) {
+            Some(rest) => !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_lowercase()),
+            None => false,
+        })
+}
+
+fn is_p_form_stem(name: &str) -> bool {
+    if let Some(rest) = name.strip_prefix("nvme") {
+        if let Some((controller, namespace)) = rest.split_once('n') {
+            if is_device_index(controller) && is_device_index(namespace) {
+                return true;
+            }
+        }
+    }
+    if let Some(rest) = name.strip_prefix("mmcblk") {
+        return is_device_index(rest);
+    }
+    if let Some(rest) = name.strip_prefix("loop") {
+        return is_device_index(rest);
+    }
+    if let Some(rest) = name.strip_prefix("md") {
+        return is_device_index(rest);
+    }
+    false
+}
+
+fn is_whole_device_form(name: &str) -> bool {
+    if is_letter_partition_stem(name) {
+        return true;
+    }
+    is_p_form_stem(name)
+}
+
+fn p_suffix(name: &str) -> Option<(&str, &str)> {
+    let index = name.rfind('p')?;
+    let digits = &name[index + 1..];
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some((&name[..index], digits))
+}
+
+fn trailing_digit_run(name: &str) -> Option<(&str, &str)> {
+    let digits = name
+        .chars()
+        .rev()
+        .take_while(|character| character.is_ascii_digit())
+        .count();
+    if digits == 0 {
+        return None;
+    }
+    let split = name.len() - digits;
+    Some((&name[..split], &name[split..]))
+}
+
+fn validate_partition_digits(digits: &str) -> Result<(), PartitionPathError> {
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(PartitionPathError::MissingNumber);
+    }
+    if digits == "0" {
+        return Err(PartitionPathError::Zero);
+    }
+    if digits.starts_with('0') {
+        return Err(PartitionPathError::LeadingZero);
+    }
+    Ok(())
+}
+
+fn validate_named_partition(name: &str) -> Result<(), PartitionPathError> {
+    if is_whole_device_form(name) {
+        return Err(PartitionPathError::MissingNumber);
+    }
+    if let Some((prefix, digits)) = p_suffix(name) {
+        if is_p_form_stem(prefix) {
+            return validate_partition_digits(digits);
+        }
+    }
+    if let Some((stem, digits)) = trailing_digit_run(name) {
+        if is_letter_partition_stem(stem) {
+            return validate_partition_digits(digits);
+        }
+        return Err(PartitionPathError::UnknownForm {
+            name: name.to_owned(),
+        });
+    }
+    Err(PartitionPathError::MissingNumber)
+}
+
+fn validate_by_id_or_path_partition(name: &str) -> Result<(), PartitionPathError> {
+    let Some(index) = name.rfind("-part") else {
+        return Err(PartitionPathError::MissingNumber);
+    };
+    validate_partition_digits(&name[index + "-part".len()..])
+}
+
+fn validate_partuuid_reference(name: &str) -> Result<(), PartitionPathError> {
+    if validate_uuid(name).is_ok() {
+        return Ok(());
+    }
+    let bytes = name.as_bytes();
+    let is_mbr_signature = bytes.len() == 11
+        && bytes[8] == b'-'
+        && bytes[..8].iter().all(|byte| byte.is_ascii_hexdigit())
+        && bytes[9..].iter().all(|byte| byte.is_ascii_hexdigit());
+    if is_mbr_signature {
+        return Ok(());
+    }
+    Err(PartitionPathError::InvalidPartUuid(name.to_owned()))
+}
+
+fn validate_partition_path(value: &str) -> Result<(), PartitionPathError> {
+    validate_device_path(value)?;
+    let rest = &value["/dev/".len()..];
+    let components: Vec<&str> = rest.split('/').collect();
+    let name = components[components.len() - 1];
+    if components.len() == 3 && components[0] == "disk" {
+        match components[1] {
+            "by-partuuid" => return validate_partuuid_reference(name),
+            "by-partlabel" => {
+                return if name.chars().count() > MAX_PARTITION_LABEL_LENGTH {
+                    Err(PartitionPathError::PartLabelTooLong)
+                } else {
+                    Ok(())
+                };
+            }
+            "by-uuid" | "by-label" => return Err(PartitionPathError::MissingNumber),
+            "by-id" | "by-path" => return validate_by_id_or_path_partition(name),
+            _ => {}
+        }
+    }
+    validate_named_partition(name)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,20 +355,13 @@ impl fmt::Display for DevicePath {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct PartitionPath(String);
 
 impl PartitionPath {
     fn validate(value: &str) -> Result<(), PartitionPathError> {
-        validate_device_path(value)?;
-        if !value
-            .chars()
-            .last()
-            .is_some_and(|character| character.is_ascii_digit())
-        {
-            return Err(PartitionPathError::MissingNumber);
-        }
-        Ok(())
+        validate_partition_path(value)
     }
 }
 
@@ -321,7 +505,8 @@ impl fmt::Display for FilesystemUuid {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct PartitionUuid(String);
 
 impl PartitionUuid {
@@ -415,13 +600,13 @@ impl fmt::Display for FilesystemLabel {
 pub struct PartitionLabel(String);
 
 impl PartitionLabel {
-    fn validate(value: &str) -> Result<(), LabelError> {
-        validate_label(value)
+    fn validate(value: &str) -> Result<(), PartitionLabelError> {
+        validate_partition_label(value)
     }
 }
 
 impl TryFrom<&str> for PartitionLabel {
-    type Error = LabelError;
+    type Error = PartitionLabelError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         Self::validate(value)?;
@@ -430,7 +615,7 @@ impl TryFrom<&str> for PartitionLabel {
 }
 
 impl TryFrom<String> for PartitionLabel {
-    type Error = LabelError;
+    type Error = PartitionLabelError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         Self::validate(&value)?;
@@ -513,6 +698,8 @@ impl PlannedFilesystem {
 pub struct PartitionPlan {
     number: PartitionNumber,
     size: Option<ByteSize>,
+    #[serde(rename = "partuuid")]
+    part_uuid: Option<PartitionUuid>,
     label: Option<PartitionLabel>,
     filesystem: Option<PlannedFilesystem>,
 }
@@ -521,12 +708,14 @@ impl PartitionPlan {
     pub fn new(
         number: PartitionNumber,
         size: Option<ByteSize>,
+        part_uuid: Option<PartitionUuid>,
         label: Option<PartitionLabel>,
         filesystem: Option<PlannedFilesystem>,
     ) -> Self {
         Self {
             number,
             size,
+            part_uuid,
             label,
             filesystem,
         }
@@ -538,6 +727,10 @@ impl PartitionPlan {
 
     pub const fn size(&self) -> Option<ByteSize> {
         self.size
+    }
+
+    pub const fn part_uuid(&self) -> Option<&PartitionUuid> {
+        self.part_uuid.as_ref()
     }
 
     pub const fn label(&self) -> Option<&PartitionLabel> {
@@ -621,10 +814,16 @@ mod tests {
                 .as_ref(),
             "/dev/disk/by-id/ata-WDC_WD40EFRX"
         );
+        assert_eq!(
+            DevicePath::try_from("/dev/disk/by-path/pci-0000:03:00.0-ata-1")
+                .unwrap()
+                .as_ref(),
+            "/dev/disk/by-path/pci-0000:03:00.0-ata-1"
+        );
     }
 
     #[test]
-    fn rejects_invalid_device_paths() {
+    fn rejects_device_paths_outside_dev() {
         assert_eq!(
             DevicePath::try_from("sda"),
             Err(DevicePathError::NotUnderDev)
@@ -634,40 +833,185 @@ mod tests {
             Err(DevicePathError::NotUnderDev)
         );
         assert_eq!(
+            DevicePath::try_from("/devx/sda"),
+            Err(DevicePathError::NotUnderDev)
+        );
+        assert_eq!(
+            DevicePath::try_from("/etc/shadow"),
+            Err(DevicePathError::NotUnderDev)
+        );
+        assert_eq!(
             DevicePath::try_from("/dev/"),
             Err(DevicePathError::EmptyName)
         );
+    }
+
+    #[test]
+    fn rejects_traversal_and_empty_components() {
+        assert_eq!(
+            DevicePath::try_from("/dev/../sda"),
+            Err(DevicePathError::ForbiddenComponent {
+                component: "..".to_owned()
+            })
+        );
+        assert_eq!(
+            DevicePath::try_from("/dev/../../etc/shadow"),
+            Err(DevicePathError::ForbiddenComponent {
+                component: "..".to_owned()
+            })
+        );
+        assert_eq!(
+            DevicePath::try_from("/dev/disk/by-id/../../sda"),
+            Err(DevicePathError::ForbiddenComponent {
+                component: "..".to_owned()
+            })
+        );
+        assert_eq!(
+            DevicePath::try_from("/dev/./sda"),
+            Err(DevicePathError::ForbiddenComponent {
+                component: ".".to_owned()
+            })
+        );
+        assert_eq!(
+            DevicePath::try_from("/dev//sda"),
+            Err(DevicePathError::EmptyComponent)
+        );
+        assert_eq!(
+            DevicePath::try_from("/dev/sda/"),
+            Err(DevicePathError::EmptyComponent)
+        );
+    }
+
+    #[test]
+    fn rejects_device_paths_with_invalid_characters() {
         assert!(matches!(
             DevicePath::try_from("/dev/sd a"),
+            Err(DevicePathError::InvalidCharacter { .. })
+        ));
+        assert!(matches!(
+            DevicePath::try_from("/dev/sd\tb"),
+            Err(DevicePathError::InvalidCharacter { .. })
+        ));
+        assert!(matches!(
+            DevicePath::try_from("/dev/sd\0c"),
             Err(DevicePathError::InvalidCharacter { .. })
         ));
     }
 
     #[test]
     fn accepts_partition_paths() {
+        let accepted = [
+            "/dev/sda1",
+            "/dev/sda11",
+            "/dev/sdaa12",
+            "/dev/sdap1",
+            "/dev/vda2",
+            "/dev/hda1",
+            "/dev/nvme0n1p1",
+            "/dev/nvme1n1p3",
+            "/dev/mmcblk0p2",
+            "/dev/loop0p1",
+            "/dev/md0p1",
+            "/dev/md127p3",
+            "/dev/disk/by-id/ata-WDC_WD40EFRX-68N32N0_WD-WCC7K3-part1",
+            "/dev/disk/by-path/pci-0000:03:00.0-ata-1-part2",
+            "/dev/disk/by-partuuid/123e4567-e89b-12d3-a456-426614174000",
+            "/dev/disk/by-partuuid/1234abcd-01",
+            "/dev/disk/by-partlabel/nixos-root",
+        ];
+        for path in accepted {
+            let parsed =
+                PartitionPath::try_from(path).unwrap_or_else(|error| panic!("{path}: {error}"));
+            assert_eq!(parsed.as_ref(), path);
+        }
+    }
+
+    #[test]
+    fn rejects_partition_paths_without_partition_number() {
+        let rejected: [(&str, PartitionPathError); 6] = [
+            ("/dev/sda", PartitionPathError::MissingNumber),
+            ("/dev/nvme0n1", PartitionPathError::MissingNumber),
+            ("/dev/sdaX", PartitionPathError::MissingNumber),
+            (
+                "/dev/disk/by-id/ata-WDC_WD40EFRX",
+                PartitionPathError::MissingNumber,
+            ),
+            (
+                "/dev/disk/by-uuid/123e4567-e89b-12d3-a456-426614174000",
+                PartitionPathError::MissingNumber,
+            ),
+            ("/dev/disk/by-label/ESP", PartitionPathError::MissingNumber),
+        ];
+        for (path, expected) in rejected {
+            assert_eq!(PartitionPath::try_from(path), Err(expected), "{path}");
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_partition_numbers_and_forms() {
+        let rejected: [(&str, PartitionPathError); 7] = [
+            ("/dev/sda0", PartitionPathError::Zero),
+            ("/dev/sda01", PartitionPathError::LeadingZero),
+            ("/dev/nvme0n1p0", PartitionPathError::Zero),
+            ("/dev/nvme0n1p01", PartitionPathError::LeadingZero),
+            (
+                "/dev/disk/by-id/ata-WDC_WD40EFRX-part0",
+                PartitionPathError::Zero,
+            ),
+            (
+                "/dev/disk/by-id/ata-WDC_WD40EFRX-part01",
+                PartitionPathError::LeadingZero,
+            ),
+            (
+                "/dev/foo1",
+                PartitionPathError::UnknownForm {
+                    name: "foo1".to_owned(),
+                },
+            ),
+        ];
+        for (path, expected) in rejected {
+            assert_eq!(PartitionPath::try_from(path), Err(expected), "{path}");
+        }
+        assert!(matches!(
+            PartitionPath::try_from("/dev/sdaX1"),
+            Err(PartitionPathError::UnknownForm { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_partition_paths_with_traversal_and_invalid_partuuid() {
+        assert!(matches!(
+            PartitionPath::try_from("/dev/../sda1"),
+            Err(PartitionPathError::Device(
+                DevicePathError::ForbiddenComponent { .. }
+            ))
+        ));
         assert_eq!(
-            PartitionPath::try_from("/dev/sda1").unwrap().as_ref(),
-            "/dev/sda1"
+            PartitionPath::try_from("/dev/sda1/"),
+            Err(PartitionPathError::Device(DevicePathError::EmptyComponent))
         );
         assert_eq!(
-            PartitionPath::try_from("/dev/nvme0n1p1").unwrap().as_ref(),
-            "/dev/nvme0n1p1"
+            PartitionPath::try_from("/dev/disk/by-partuuid/not-a-uuid"),
+            Err(PartitionPathError::InvalidPartUuid("not-a-uuid".to_owned()))
+        );
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-partuuid/123e4567-e89b-12d3-a456-42661417400"),
+            Err(PartitionPathError::InvalidPartUuid(
+                "123e4567-e89b-12d3-a456-42661417400".to_owned()
+            ))
         );
     }
 
     #[test]
-    fn rejects_partition_paths_without_number() {
+    fn rejects_overlong_partlabel_references() {
+        let long = "a".repeat(MAX_PARTITION_LABEL_LENGTH + 1);
         assert_eq!(
-            PartitionPath::try_from("/dev/sda"),
-            Err(PartitionPathError::MissingNumber)
+            PartitionPath::try_from(format!("/dev/disk/by-partlabel/{long}").as_str()),
+            Err(PartitionPathError::PartLabelTooLong)
         );
-        assert_eq!(
-            PartitionPath::try_from("/dev/sdaX"),
-            Err(PartitionPathError::MissingNumber)
-        );
-        assert_eq!(
-            PartitionPath::try_from("sda1"),
-            Err(PartitionPathError::Device(DevicePathError::NotUnderDev))
+        let exact = "a".repeat(MAX_PARTITION_LABEL_LENGTH);
+        assert!(
+            PartitionPath::try_from(format!("/dev/disk/by-partlabel/{exact}").as_str()).is_ok()
         );
     }
 
@@ -698,19 +1042,25 @@ mod tests {
             FilesystemLabel::try_from("root fs").unwrap().as_ref(),
             "root fs"
         );
+        let exact = "a".repeat(MAX_PARTITION_LABEL_LENGTH);
+        assert!(PartitionLabel::try_from(exact.as_str()).is_ok());
     }
 
     #[test]
-    fn rejects_invalid_labels() {
+    fn partition_labels_keep_their_own_rules() {
         assert_eq!(FilesystemLabel::try_from(""), Err(LabelError::Empty));
         assert_eq!(
             PartitionLabel::try_from("bad\nlabel"),
-            Err(LabelError::ControlCharacter)
+            Err(PartitionLabelError::ControlCharacter)
         );
-        let overlong = "a".repeat(MAX_LABEL_LENGTH + 1);
+        let overlong = "a".repeat(MAX_PARTITION_LABEL_LENGTH + 1);
         assert_eq!(
             PartitionLabel::try_from(overlong.as_str()),
-            Err(LabelError::TooLong)
+            Err(PartitionLabelError::TooLong)
+        );
+        assert_eq!(
+            PartitionLabel::try_from(""),
+            Err(PartitionLabelError::Empty)
         );
     }
 
@@ -743,6 +1093,77 @@ mod tests {
             PartitionUuid::try_from("123e4567-e89b-12d3-a456-42661417400"),
             Err(UuidError::Length)
         );
+    }
+
+    #[test]
+    fn identity_types_round_trip_through_json() {
+        let device = DevicePath::try_from("/dev/disk/by-id/ata-WDC_WD40EFRX").unwrap();
+        let round_tripped: DevicePath =
+            serde_json::from_value(serde_json::to_value(&device).unwrap()).unwrap();
+        assert_eq!(round_tripped, device);
+
+        let partition = PartitionPath::try_from("/dev/nvme0n1p2").unwrap();
+        let round_tripped: PartitionPath =
+            serde_json::from_value(serde_json::to_value(&partition).unwrap()).unwrap();
+        assert_eq!(round_tripped, partition);
+
+        let part_uuid = PartitionUuid::try_from("c6d9e55b-2d3a-4a4e-9b1f-2f9d6b1f1a01").unwrap();
+        let round_tripped: PartitionUuid =
+            serde_json::from_value(serde_json::to_value(&part_uuid).unwrap()).unwrap();
+        assert_eq!(round_tripped, part_uuid);
+
+        let filesystem_uuid = uuid("123e4567-e89b-12d3-a456-426614174000");
+        let round_tripped: FilesystemUuid =
+            serde_json::from_value(serde_json::to_value(&filesystem_uuid).unwrap()).unwrap();
+        assert_eq!(round_tripped, filesystem_uuid);
+
+        let invalid: Result<DevicePath, _> =
+            serde_json::from_value(serde_json::json!("/dev/../sda"));
+        assert!(invalid.is_err());
+        let invalid: Result<PartitionPath, _> =
+            serde_json::from_value(serde_json::json!("/dev/sda0"));
+        assert!(invalid.is_err());
+        let invalid: Result<PartitionUuid, _> = serde_json::from_value(serde_json::json!("nope"));
+        assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn partition_plan_round_trips_identity() {
+        let plan = PartitionPlan::new(
+            PartitionNumber::try_from(2).unwrap(),
+            Some(ByteSize::try_from(2_147_483_648).unwrap()),
+            Some(PartitionUuid::try_from("c6d9e55b-2d3a-4a4e-9b1f-2f9d6b1f1a01").unwrap()),
+            Some(PartitionLabel::try_from("nixos-root").unwrap()),
+            Some(PlannedFilesystem::new(
+                FilesystemKind::Ext4,
+                Some(FilesystemLabel::try_from("nixos").unwrap()),
+                Some(uuid("123e4567-e89b-12d3-a456-426614174000")),
+            )),
+        );
+        let value = serde_json::to_value(&plan).unwrap();
+        let restored: PartitionPlan = serde_json::from_value(value).unwrap();
+        assert_eq!(restored, plan);
+        assert_eq!(
+            restored.part_uuid().map(AsRef::<str>::as_ref),
+            Some("c6d9e55b-2d3a-4a4e-9b1f-2f9d6b1f1a01")
+        );
+        assert_eq!(
+            restored.label().map(AsRef::<str>::as_ref),
+            Some("nixos-root")
+        );
+        assert_eq!(
+            restored
+                .filesystem()
+                .unwrap()
+                .uuid()
+                .map(AsRef::<str>::as_ref),
+            Some("123e4567-e89b-12d3-a456-426614174000")
+        );
+        let serialized = serde_json::to_value(&plan).unwrap();
+        let object = serialized.as_object().unwrap();
+        assert!(object.contains_key("partuuid"));
+        assert!(object.contains_key("label"));
+        assert!(object.contains_key("filesystem"));
     }
 
     #[test]
@@ -782,8 +1203,20 @@ mod tests {
     fn rejects_unordered_and_duplicate_partitions() {
         let device = DevicePath::try_from("/dev/sda").unwrap();
         let partitions = vec![
-            PartitionPlan::new(PartitionNumber::try_from(2).unwrap(), None, None, None),
-            PartitionPlan::new(PartitionNumber::try_from(1).unwrap(), None, None, None),
+            PartitionPlan::new(
+                PartitionNumber::try_from(2).unwrap(),
+                None,
+                None,
+                None,
+                None,
+            ),
+            PartitionPlan::new(
+                PartitionNumber::try_from(1).unwrap(),
+                None,
+                None,
+                None,
+                None,
+            ),
         ];
         assert_eq!(
             StoragePreparationPlan::new(device.clone(), partitions),
@@ -794,8 +1227,20 @@ mod tests {
         );
 
         let partitions = vec![
-            PartitionPlan::new(PartitionNumber::try_from(1).unwrap(), None, None, None),
-            PartitionPlan::new(PartitionNumber::try_from(1).unwrap(), None, None, None),
+            PartitionPlan::new(
+                PartitionNumber::try_from(1).unwrap(),
+                None,
+                None,
+                None,
+                None,
+            ),
+            PartitionPlan::new(
+                PartitionNumber::try_from(1).unwrap(),
+                None,
+                None,
+                None,
+                None,
+            ),
         ];
         assert_eq!(
             StoragePreparationPlan::new(device, partitions),
@@ -813,6 +1258,7 @@ mod tests {
             PartitionNumber::try_from(1).unwrap(),
             Some(ByteSize::try_from(1_073_741_824).unwrap()),
             None,
+            None,
             Some(PlannedFilesystem::new(
                 FilesystemKind::Vfat,
                 Some(FilesystemLabel::try_from("ESP").unwrap()),
@@ -821,6 +1267,7 @@ mod tests {
         );
         let root = PartitionPlan::new(
             PartitionNumber::try_from(2).unwrap(),
+            None,
             None,
             None,
             Some(PlannedFilesystem::new(

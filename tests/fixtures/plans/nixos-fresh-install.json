@@ -13,6 +13,7 @@
       {
         "number": 1,
         "size": 1073741824,
+        "partuuid": "c6d9e55b-2d3a-4a4e-9b1f-2f9d6b1f1a01",
         "label": null,
         "filesystem": {
           "kind": "vfat",
@@ -23,6 +24,7 @@
       {
         "number": 2,
         "size": null,
+        "partuuid": null,
         "label": null,
         "filesystem": {
           "kind": "ext4",
