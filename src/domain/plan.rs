@@ -220,10 +220,16 @@ impl PlanProgress {
         self.stages.get(index)
     }
 
-    pub fn next_pending(&self) -> Option<usize> {
-        self.stages
+    /// Returns the index of the next runnable stage: one that has not
+    /// started while every predecessor is completed. A stage that is
+    /// running, awaiting verification, or failed blocks all later
+    /// stages, so they are never presented as runnable.
+    pub fn next_runnable(&self) -> Option<usize> {
+        let blocked = self
+            .stages
             .iter()
-            .position(|stage| stage.status() == StageStatus::NotStarted)
+            .position(|stage| stage.status() != StageStatus::Completed)?;
+        (self.stages[blocked].status() == StageStatus::NotStarted).then_some(blocked)
     }
 
     pub fn is_complete(&self) -> bool {
@@ -285,6 +291,7 @@ impl PlanProgress {
 #[cfg(test)]
 mod tests {
     use super::super::host::HostName;
+    use super::super::stage::{StageFailure, VerificationFailure};
     use super::super::storage::{
         ByteSize, DevicePath, FilesystemKind, PartitionNumber, PartitionPlan, PlannedFilesystem,
     };
@@ -565,7 +572,7 @@ mod tests {
     fn progress_runs_stages_in_order_to_completion() {
         let mut progress = fresh_plan_with_storage().into_progress();
         assert_eq!(progress.stages().len(), 2);
-        assert_eq!(progress.next_pending(), Some(0));
+        assert_eq!(progress.next_runnable(), Some(0));
         assert!(!progress.is_complete());
 
         progress.begin(0).unwrap();
@@ -576,7 +583,7 @@ mod tests {
             .unwrap();
         progress.complete(0).unwrap();
         assert_eq!(progress.stage(0).unwrap().status(), StageStatus::Completed);
-        assert_eq!(progress.next_pending(), Some(1));
+        assert_eq!(progress.next_runnable(), Some(1));
 
         progress.begin(1).unwrap();
         progress.record_result(1, StageResult::Success).unwrap();
@@ -586,7 +593,90 @@ mod tests {
         progress.complete(1).unwrap();
 
         assert!(progress.is_complete());
-        assert_eq!(progress.next_pending(), None);
+        assert_eq!(progress.next_runnable(), None);
+    }
+
+    #[test]
+    fn next_runnable_follows_the_sequence() {
+        let mut progress = fresh_plan_with_storage().into_progress();
+        assert_eq!(progress.next_runnable(), Some(0));
+
+        // A completed predecessor releases the next stage.
+        progress.begin(0).unwrap();
+        progress.record_result(0, StageResult::Success).unwrap();
+        progress
+            .record_verification(0, VerificationResult::Passed)
+            .unwrap();
+        progress.complete(0).unwrap();
+        assert_eq!(progress.next_runnable(), Some(1));
+
+        progress.begin(1).unwrap();
+        progress.record_result(1, StageResult::Success).unwrap();
+        progress
+            .record_verification(1, VerificationResult::Passed)
+            .unwrap();
+        progress.complete(1).unwrap();
+        assert_eq!(progress.next_runnable(), None);
+    }
+
+    #[test]
+    fn next_runnable_is_none_while_a_stage_is_in_flight() {
+        let mut progress = fresh_plan_with_storage().into_progress();
+        progress.begin(0).unwrap();
+        assert_eq!(progress.next_runnable(), None);
+
+        progress.record_result(0, StageResult::Success).unwrap();
+        assert_eq!(progress.next_runnable(), None);
+
+        progress
+            .record_verification(0, VerificationResult::Passed)
+            .unwrap();
+        assert_eq!(progress.next_runnable(), None);
+
+        // Completing the in-flight stage unblocks the successor.
+        progress.complete(0).unwrap();
+        assert_eq!(progress.next_runnable(), Some(1));
+    }
+
+    #[test]
+    fn next_runnable_is_none_after_a_failed_operation() {
+        let mut progress = fresh_plan_with_storage().into_progress();
+        progress.begin(0).unwrap();
+        progress
+            .record_result(
+                0,
+                StageResult::Failure(StageFailure::new("partitioning failed")),
+            )
+            .unwrap();
+        assert_eq!(progress.next_runnable(), None);
+
+        // The later stage stays not started but must never be presented
+        // as runnable while the failure stands.
+        assert_eq!(progress.stage(1).unwrap().status(), StageStatus::NotStarted);
+        assert_eq!(progress.next_runnable(), None);
+        assert_eq!(
+            progress.begin(1),
+            Err(PlanProgressError::Blocked {
+                index: 1,
+                blocked: 0,
+                status: StageStatus::Failed
+            })
+        );
+    }
+
+    #[test]
+    fn next_runnable_is_none_after_failed_verification() {
+        let mut progress = fresh_plan_with_storage().into_progress();
+        progress.begin(0).unwrap();
+        progress.record_result(0, StageResult::Success).unwrap();
+        progress
+            .record_verification(
+                0,
+                VerificationResult::Failed(VerificationFailure::new("filesystem check failed")),
+            )
+            .unwrap();
+        assert_eq!(progress.stage(0).unwrap().status(), StageStatus::Failed);
+        assert_eq!(progress.next_runnable(), None);
     }
 
     #[test]
