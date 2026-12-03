@@ -50,7 +50,7 @@ fn adoption_plan() -> DeploymentPlan {
     DeploymentPlan::new(
         host(),
         DeploymentTarget::NixosExistingAdoption,
-        ApprovalRequirement::NotRequired,
+        ApprovalRequirement::Required(ApprovalReason::SystemChange),
         None,
     )
     .unwrap()
@@ -79,7 +79,7 @@ fn adoption_plan_round_trips_through_json() {
     let plan = adoption_plan();
     let json = serde_json::to_string(&plan).unwrap();
     assert!(json.contains("\"target\":\"nixos-existing-adoption\""));
-    assert!(json.contains("\"approval\":\"not-required\""));
+    assert!(json.contains("\"approval\":{\"required\":\"system-change\"}"));
     assert!(json.contains("\"storage\":null"));
     let parsed: DeploymentPlan = serde_json::from_str(&json).unwrap();
     assert_eq!(parsed, plan);
@@ -144,8 +144,25 @@ fn fixture_plan_round_trips_without_loss() {
 }
 
 #[test]
+fn adoption_json_without_system_change_approval_is_rejected() {
+    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-existing-adoption","approval":"not-required","storage":null}"#;
+    let error = serde_json::from_str::<DeploymentPlan>(raw).unwrap_err();
+    assert!(error.to_string().contains("system-change"), "{error}");
+
+    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-existing-adoption","approval":{"required":"storage-destruction"},"storage":null}"#;
+    assert!(serde_json::from_str::<DeploymentPlan>(raw).is_err());
+}
+
+#[test]
+fn fresh_install_with_wrong_approval_json_is_rejected() {
+    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-fresh-install","approval":{"required":"system-change"},"storage":{"device":"/dev/sda","partitions":[{"number":1,"size":null,"partuuid":null,"label":null,"filesystem":null}]}}"#;
+    let error = serde_json::from_str::<DeploymentPlan>(raw).unwrap_err();
+    assert!(error.to_string().contains("storage-destruction"), "{error}");
+}
+
+#[test]
 fn storage_on_non_fresh_install_json_is_rejected() {
-    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-existing-adoption","approval":"not-required","storage":{"device":"/dev/sda","partitions":[{"number":1,"size":null,"label":null,"filesystem":null}]},"stages":["adopt-nixos"]}"#;
+    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-existing-adoption","approval":{"required":"system-change"},"storage":{"device":"/dev/sda","partitions":[{"number":1,"size":null,"label":null,"filesystem":null}]},"stages":["adopt-nixos"]}"#;
     assert!(serde_json::from_str::<DeploymentPlan>(raw).is_err());
 }
 
@@ -157,6 +174,6 @@ fn unordered_partitions_json_is_rejected() {
 
 #[test]
 fn invalid_hostname_json_is_rejected() {
-    let raw = r#"{"host":{"name":"-bad-"},"target":"nixos-existing-adoption","approval":"not-required","storage":null,"stages":["adopt-nixos"]}"#;
+    let raw = r#"{"host":{"name":"-bad-"},"target":"nixos-existing-adoption","approval":{"required":"system-change"},"storage":null,"stages":["adopt-nixos"]}"#;
     assert!(serde_json::from_str::<DeploymentPlan>(raw).is_err());
 }

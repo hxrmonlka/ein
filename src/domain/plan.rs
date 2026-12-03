@@ -13,10 +13,16 @@ use super::target::DeploymentTarget;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PlanError {
-    #[error("plans that prepare storage require approval for storage destruction")]
-    ApprovalRequired,
     #[error("{target} plans must not include storage preparation")]
     StorageNotAllowed { target: DeploymentTarget },
+    #[error("{target} plans require {expected}, but the plan declares {actual}")]
+    ApprovalMismatch {
+        target: DeploymentTarget,
+        expected: ApprovalReason,
+        actual: ApprovalRequirement,
+    },
+    #[error("approval for {reason} is not applicable to this plan")]
+    UnjustifiedApproval { reason: ApprovalReason },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,10 +45,36 @@ impl DeploymentPlan {
         if storage.is_some() && target != DeploymentTarget::NixosFreshInstall {
             return Err(PlanError::StorageNotAllowed { target });
         }
-        if storage.is_some()
-            && approval != ApprovalRequirement::Required(ApprovalReason::StorageDestruction)
-        {
-            return Err(PlanError::ApprovalRequired);
+
+        let required_reason = match target {
+            // Mode B switches the running system and always needs an
+            // explicit approval before that happens.
+            DeploymentTarget::NixosExistingAdoption => Some(ApprovalReason::SystemChange),
+            // Storage preparation destroys existing partitions and
+            // filesystems, so it is only representable alongside its
+            // dedicated approval.
+            DeploymentTarget::NixosFreshInstall if storage.is_some() => {
+                Some(ApprovalReason::StorageDestruction)
+            }
+            _ => None,
+        };
+        match (required_reason, approval) {
+            (Some(expected), actual) if actual != ApprovalRequirement::Required(expected) => {
+                return Err(PlanError::ApprovalMismatch {
+                    target,
+                    expected,
+                    actual: approval,
+                });
+            }
+            (
+                None,
+                ApprovalRequirement::Required(
+                    reason @ (ApprovalReason::StorageDestruction | ApprovalReason::SystemChange),
+                ),
+            ) => {
+                return Err(PlanError::UnjustifiedApproval { reason });
+            }
+            _ => {}
         }
 
         let mut stages = Vec::new();
@@ -290,7 +322,7 @@ mod tests {
         let plan = DeploymentPlan::new(
             host(),
             DeploymentTarget::NixosExistingAdoption,
-            ApprovalRequirement::NotRequired,
+            ApprovalRequirement::Required(ApprovalReason::SystemChange),
             None,
         )
         .unwrap();
@@ -315,7 +347,7 @@ mod tests {
             DeploymentPlan::new(
                 host(),
                 DeploymentTarget::NixosExistingAdoption,
-                ApprovalRequirement::NotRequired,
+                ApprovalRequirement::Required(ApprovalReason::SystemChange),
                 Some(storage_plan()),
             ),
             Err(PlanError::StorageNotAllowed {
@@ -336,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_preparation_requires_approval() {
+    fn storage_preparation_requires_storage_destruction_approval() {
         assert_eq!(
             DeploymentPlan::new(
                 host(),
@@ -344,8 +376,13 @@ mod tests {
                 ApprovalRequirement::NotRequired,
                 Some(storage_plan()),
             ),
-            Err(PlanError::ApprovalRequired)
+            Err(PlanError::ApprovalMismatch {
+                target: DeploymentTarget::NixosFreshInstall,
+                expected: ApprovalReason::StorageDestruction,
+                actual: ApprovalRequirement::NotRequired,
+            })
         );
+        // An unrelated reason must not satisfy the specific requirement.
         assert_eq!(
             DeploymentPlan::new(
                 host(),
@@ -353,8 +390,124 @@ mod tests {
                 ApprovalRequirement::Required(ApprovalReason::SystemChange),
                 Some(storage_plan()),
             ),
-            Err(PlanError::ApprovalRequired)
+            Err(PlanError::ApprovalMismatch {
+                target: DeploymentTarget::NixosFreshInstall,
+                expected: ApprovalReason::StorageDestruction,
+                actual: ApprovalRequirement::Required(ApprovalReason::SystemChange),
+            })
         );
+        assert_eq!(
+            DeploymentPlan::new(
+                host(),
+                DeploymentTarget::NixosFreshInstall,
+                ApprovalRequirement::Required(ApprovalReason::OperatorRequested),
+                Some(storage_plan()),
+            ),
+            Err(PlanError::ApprovalMismatch {
+                target: DeploymentTarget::NixosFreshInstall,
+                expected: ApprovalReason::StorageDestruction,
+                actual: ApprovalRequirement::Required(ApprovalReason::OperatorRequested),
+            })
+        );
+    }
+
+    #[test]
+    fn adoption_requires_system_change_approval() {
+        assert_eq!(
+            DeploymentPlan::new(
+                host(),
+                DeploymentTarget::NixosExistingAdoption,
+                ApprovalRequirement::NotRequired,
+                None,
+            ),
+            Err(PlanError::ApprovalMismatch {
+                target: DeploymentTarget::NixosExistingAdoption,
+                expected: ApprovalReason::SystemChange,
+                actual: ApprovalRequirement::NotRequired,
+            })
+        );
+        // Unrelated reasons do not satisfy the system-change requirement.
+        for reason in [
+            ApprovalReason::StorageDestruction,
+            ApprovalReason::OperatorRequested,
+        ] {
+            assert_eq!(
+                DeploymentPlan::new(
+                    host(),
+                    DeploymentTarget::NixosExistingAdoption,
+                    ApprovalRequirement::Required(reason),
+                    None,
+                ),
+                Err(PlanError::ApprovalMismatch {
+                    target: DeploymentTarget::NixosExistingAdoption,
+                    expected: ApprovalReason::SystemChange,
+                    actual: ApprovalRequirement::Required(reason),
+                }),
+                "{reason}"
+            );
+        }
+
+        let plan = DeploymentPlan::new(
+            host(),
+            DeploymentTarget::NixosExistingAdoption,
+            ApprovalRequirement::Required(ApprovalReason::SystemChange),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.stages(), &[StageKind::AdoptNixos]);
+        assert_eq!(
+            plan.approval(),
+            ApprovalRequirement::Required(ApprovalReason::SystemChange)
+        );
+    }
+
+    #[test]
+    fn unjustified_specific_approvals_are_rejected() {
+        for reason in [
+            ApprovalReason::StorageDestruction,
+            ApprovalReason::SystemChange,
+        ] {
+            assert_eq!(
+                DeploymentPlan::new(
+                    host(),
+                    DeploymentTarget::NixosFreshInstall,
+                    ApprovalRequirement::Required(reason),
+                    None,
+                ),
+                Err(PlanError::UnjustifiedApproval { reason }),
+                "fresh install without storage with {reason}"
+            );
+            assert_eq!(
+                DeploymentPlan::new(
+                    host(),
+                    DeploymentTarget::HomeManagerStandalone,
+                    ApprovalRequirement::Required(reason),
+                    None,
+                ),
+                Err(PlanError::UnjustifiedApproval { reason }),
+                "home manager with {reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn operator_requested_approval_stays_available_on_unrestricted_plans() {
+        for target in [
+            DeploymentTarget::NixosFreshInstall,
+            DeploymentTarget::HomeManagerStandalone,
+        ] {
+            let plan = DeploymentPlan::new(
+                host(),
+                target,
+                ApprovalRequirement::Required(ApprovalReason::OperatorRequested),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                plan.approval(),
+                ApprovalRequirement::Required(ApprovalReason::OperatorRequested)
+            );
+        }
     }
 
     #[test]

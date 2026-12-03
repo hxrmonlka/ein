@@ -1,3 +1,5 @@
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +22,15 @@ impl ApprovalRequirement {
     }
 }
 
+impl fmt::Display for ApprovalRequirement {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotRequired => formatter.write_str("no approval"),
+            Self::Required(reason) => write!(formatter, "{reason} approval"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ApprovalReason {
@@ -35,6 +46,12 @@ impl ApprovalReason {
             Self::SystemChange => "system-change",
             Self::OperatorRequested => "operator-requested",
         }
+    }
+}
+
+impl fmt::Display for ApprovalReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
     }
 }
 
