@@ -13,6 +13,8 @@ use super::target::DeploymentTarget;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PlanError {
+    #[error("serialized plan must contain an explicit storage field (null for none)")]
+    MissingStorageField,
     #[error("{target} plans must not include storage preparation")]
     StorageNotAllowed { target: DeploymentTarget },
     #[error("{target} plans require {expected}, but the plan declares {actual}")]
@@ -25,7 +27,7 @@ pub enum PlanError {
     UnjustifiedApproval { reason: ApprovalReason },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "DeploymentPlanData")]
 pub struct DeploymentPlan {
     host: HostIdentity,
@@ -33,6 +35,26 @@ pub struct DeploymentPlan {
     approval: ApprovalRequirement,
     storage: Option<StoragePreparationPlan>,
     stages: Vec<StageKind>,
+}
+
+impl Serialize for DeploymentPlan {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+
+        // Only the plan's intent is serialized. The stage list is derived
+        // from target and storage by the validating constructor and is
+        // recomputed on load, so a supplied stage list can never drift
+        // from the intent it claims to describe.
+        let mut state = serializer.serialize_struct("DeploymentPlan", 4)?;
+        state.serialize_field("host", &self.host)?;
+        state.serialize_field("target", &self.target)?;
+        state.serialize_field("approval", &self.approval)?;
+        state.serialize_field("storage", &self.storage)?;
+        state.end()
+    }
 }
 
 impl DeploymentPlan {
@@ -122,18 +144,39 @@ impl DeploymentPlan {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DeploymentPlanData {
     host: HostIdentity,
     target: DeploymentTarget,
     approval: ApprovalRequirement,
-    storage: Option<StoragePreparationPlan>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    storage: Option<Option<StoragePreparationPlan>>,
+}
+
+/// Deserializes `T` and wraps it in an additional `Some`, so that an
+/// absent field (which falls back to the outer `None` via `default`)
+/// stays distinguishable from a present explicit `null` (`Some(None)`).
+fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
 }
 
 impl TryFrom<DeploymentPlanData> for DeploymentPlan {
     type Error = PlanError;
 
     fn try_from(value: DeploymentPlanData) -> Result<Self, Self::Error> {
-        Self::new(value.host, value.target, value.approval, value.storage)
+        let storage = match value.storage {
+            Some(Some(storage)) => Some(storage),
+            Some(None) => None,
+            // An omitted storage key must never silently become "no
+            // storage": the serialized format requires an explicit
+            // field, with null for none.
+            None => return Err(PlanError::MissingStorageField),
+        };
+        Self::new(value.host, value.target, value.approval, storage)
     }
 }
 

@@ -770,6 +770,7 @@ impl TryFrom<PlannedFilesystemData> for PlannedFilesystem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PartitionPlan {
     number: PartitionNumber,
     size: Option<ByteSize>,
@@ -852,6 +853,7 @@ impl StoragePreparationPlan {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoragePreparationPlanData {
     device: DevicePath,
     partitions: Vec<PartitionPlan>,

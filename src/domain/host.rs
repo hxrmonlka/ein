@@ -81,6 +81,7 @@ impl fmt::Display for HostName {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HostIdentity {
     name: HostName,
 }

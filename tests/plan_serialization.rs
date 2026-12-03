@@ -144,6 +144,95 @@ fn fixture_plan_round_trips_without_loss() {
 }
 
 #[test]
+fn supplied_stage_lists_are_rejected() {
+    let stages = r#","stages":["prepare-storage","install-nixos"]}"#;
+    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-fresh-install","approval":{"required":"storage-destruction"},"storage":{"device":"/dev/sda","partitions":[{"number":1,"size":null,"partuuid":null,"label":null,"filesystem":null}]}}"#;
+    let raw = raw.trim_end_matches('}').to_string() + stages;
+    let error = serde_json::from_str::<DeploymentPlan>(&raw).unwrap_err();
+    assert!(error.to_string().contains("stages"), "{error}");
+
+    let stages = r#","stages":["install-nixos","prepare-storage"]}"#;
+    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-fresh-install","approval":{"required":"storage-destruction"},"storage":{"device":"/dev/sda","partitions":[{"number":1,"size":null,"partuuid":null,"label":null,"filesystem":null}]}}"#;
+    let raw = raw.trim_end_matches('}').to_string() + stages;
+    let error = serde_json::from_str::<DeploymentPlan>(&raw).unwrap_err();
+    assert!(error.to_string().contains("stages"), "{error}");
+}
+
+#[test]
+fn unknown_fields_are_rejected() {
+    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-fresh-install","approval":"not-required","storage":null,"bogus":true}"#;
+    let error = serde_json::from_str::<DeploymentPlan>(raw).unwrap_err();
+    assert!(error.to_string().contains("bogus"), "{error}");
+
+    let raw = r#"{"host":{"name":"tanuki","extra":1},"target":"nixos-fresh-install","approval":"not-required","storage":null}"#;
+    let error = serde_json::from_str::<DeploymentPlan>(raw).unwrap_err();
+    assert!(error.to_string().contains("extra"), "{error}");
+
+    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-fresh-install","approval":"not-required","storage":{"device":"/dev/sda","partitions":[{"number":1,"size":null,"partuuid":null,"label":null,"filesystem":null,"surprise":2}]}}"#;
+    let error = serde_json::from_str::<DeploymentPlan>(raw).unwrap_err();
+    assert!(error.to_string().contains("surprise"), "{error}");
+
+    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-fresh-install","approval":"not-required","storage":{"device":"/dev/sda","partitions":[{"number":1,"size":null,"partuuid":null,"label":null,"filesystem":null}],"bogus":1}}"#;
+    let error = serde_json::from_str::<DeploymentPlan>(raw).unwrap_err();
+    assert!(error.to_string().contains("bogus"), "{error}");
+}
+
+#[test]
+fn missing_required_fields_are_rejected() {
+    let raw = r#"{"target":"nixos-fresh-install","approval":"not-required","storage":null}"#;
+    let error = serde_json::from_str::<DeploymentPlan>(raw).unwrap_err();
+    assert!(error.to_string().contains("host"), "{error}");
+
+    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-fresh-install","storage":null}"#;
+    let error = serde_json::from_str::<DeploymentPlan>(raw).unwrap_err();
+    assert!(error.to_string().contains("approval"), "{error}");
+
+    // An omitted storage key must not silently become "no storage".
+    let raw =
+        r#"{"host":{"name":"tanuki"},"target":"nixos-fresh-install","approval":"not-required"}"#;
+    let error = serde_json::from_str::<DeploymentPlan>(raw).unwrap_err();
+    assert!(
+        error.to_string().contains("explicit storage field"),
+        "{error}"
+    );
+}
+
+#[test]
+fn invalid_nested_storage_values_are_rejected() {
+    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-fresh-install","approval":{"required":"storage-destruction"},"storage":{"device":"/dev/../etc","partitions":[{"number":1,"size":null,"partuuid":null,"label":null,"filesystem":null}]}}"#;
+    assert!(serde_json::from_str::<DeploymentPlan>(raw).is_err());
+
+    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-fresh-install","approval":{"required":"storage-destruction"},"storage":{"device":"/dev/sda","partitions":[{"number":0,"size":null,"partuuid":null,"label":null,"filesystem":null}]}}"#;
+    assert!(serde_json::from_str::<DeploymentPlan>(raw).is_err());
+}
+
+#[test]
+fn serialization_is_deterministic_and_carries_intent_only() {
+    let plan = fresh_plan();
+    let first = serde_json::to_string(&plan).unwrap();
+    let second = serde_json::to_string(&plan).unwrap();
+    assert_eq!(first, second);
+
+    // Serialized key order is fixed by the manual Serialize impl.
+    let host = first.find("\"host\"").unwrap();
+    let target = first.find("\"target\"").unwrap();
+    let approval = first.find("\"approval\"").unwrap();
+    let storage = first.find("\"storage\"").unwrap();
+    assert!(host < target && target < approval && approval < storage);
+
+    let value: serde_json::Value = serde_json::from_str(&first).unwrap();
+    let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(keys, ["approval", "host", "storage", "target"]);
+
+    // The stage list is derived by the validating constructor, not stored.
+    assert_eq!(
+        plan.stages(),
+        &[StageKind::PrepareStorage, StageKind::InstallNixos][..]
+    );
+}
+
+#[test]
 fn adoption_json_without_system_change_approval_is_rejected() {
     let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-existing-adoption","approval":"not-required","storage":null}"#;
     let error = serde_json::from_str::<DeploymentPlan>(raw).unwrap_err();
@@ -162,18 +251,18 @@ fn fresh_install_with_wrong_approval_json_is_rejected() {
 
 #[test]
 fn storage_on_non_fresh_install_json_is_rejected() {
-    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-existing-adoption","approval":{"required":"system-change"},"storage":{"device":"/dev/sda","partitions":[{"number":1,"size":null,"label":null,"filesystem":null}]},"stages":["adopt-nixos"]}"#;
+    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-existing-adoption","approval":{"required":"system-change"},"storage":{"device":"/dev/sda","partitions":[{"number":1,"size":null,"partuuid":null,"label":null,"filesystem":null}]}}"#;
     assert!(serde_json::from_str::<DeploymentPlan>(raw).is_err());
 }
 
 #[test]
 fn unordered_partitions_json_is_rejected() {
-    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-fresh-install","approval":{"required":"storage-destruction"},"storage":{"device":"/dev/sda","partitions":[{"number":2,"size":null,"label":null,"filesystem":null},{"number":1,"size":null,"label":null,"filesystem":null}]},"stages":["prepare-storage","install-nixos"]}"#;
+    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-fresh-install","approval":{"required":"storage-destruction"},"storage":{"device":"/dev/sda","partitions":[{"number":2,"size":null,"partuuid":null,"label":null,"filesystem":null},{"number":1,"size":null,"partuuid":null,"label":null,"filesystem":null}]}}"#;
     assert!(serde_json::from_str::<DeploymentPlan>(raw).is_err());
 }
 
 #[test]
 fn invalid_hostname_json_is_rejected() {
-    let raw = r#"{"host":{"name":"-bad-"},"target":"nixos-existing-adoption","approval":{"required":"system-change"},"storage":null,"stages":["adopt-nixos"]}"#;
+    let raw = r#"{"host":{"name":"-bad-"},"target":"nixos-existing-adoption","approval":{"required":"system-change"},"storage":null}"#;
     assert!(serde_json::from_str::<DeploymentPlan>(raw).is_err());
 }
