@@ -3,7 +3,6 @@
     "name": "ekpyrosis"
   },
   "target": "nixos-fresh-install",
-  "mode": "install",
   "approval": {
     "required": "storage-destruction"
   },

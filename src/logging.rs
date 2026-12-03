@@ -2,8 +2,8 @@ use std::env::{self, VarError};
 use std::io::IsTerminal;
 
 use thiserror::Error;
-use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
+use tracing_subscriber::EnvFilter;
 
 pub const FILTER_ENV: &str = "EIN_LOG";
 

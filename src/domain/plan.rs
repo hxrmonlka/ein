@@ -9,19 +9,14 @@ use super::stage::{
     Stage, StageKind, StageResult, StageStatus, StageTransitionError, VerificationResult,
 };
 use super::storage::StoragePreparationPlan;
-use super::target::{DeploymentMode, DeploymentTarget};
+use super::target::DeploymentTarget;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum PlanError {
-    #[error("deployment mode {mode} does not match target {target}")]
-    ModeMismatch {
-        mode: DeploymentMode,
-        target: DeploymentTarget,
-    },
-    #[error("{target} plans must not include storage preparation")]
-    StorageNotAllowed { target: DeploymentTarget },
     #[error("plans that prepare storage require approval for storage destruction")]
     ApprovalRequired,
+    #[error("{target} plans must not include storage preparation")]
+    StorageNotAllowed { target: DeploymentTarget },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,7 +24,6 @@ pub enum PlanError {
 pub struct DeploymentPlan {
     host: HostIdentity,
     target: DeploymentTarget,
-    mode: DeploymentMode,
     approval: ApprovalRequirement,
     storage: Option<StoragePreparationPlan>,
     stages: Vec<StageKind>,
@@ -39,13 +33,9 @@ impl DeploymentPlan {
     pub fn new(
         host: HostIdentity,
         target: DeploymentTarget,
-        mode: DeploymentMode,
         approval: ApprovalRequirement,
         storage: Option<StoragePreparationPlan>,
     ) -> Result<Self, PlanError> {
-        if !mode.is_compatible_with(&target) {
-            return Err(PlanError::ModeMismatch { mode, target });
-        }
         if storage.is_some() && target != DeploymentTarget::NixosFreshInstall {
             return Err(PlanError::StorageNotAllowed { target });
         }
@@ -68,7 +58,6 @@ impl DeploymentPlan {
         Ok(Self {
             host,
             target,
-            mode,
             approval,
             storage,
             stages,
@@ -81,10 +70,6 @@ impl DeploymentPlan {
 
     pub const fn target(&self) -> DeploymentTarget {
         self.target
-    }
-
-    pub const fn mode(&self) -> DeploymentMode {
-        self.mode
     }
 
     pub const fn approval(&self) -> ApprovalRequirement {
@@ -108,7 +93,6 @@ impl DeploymentPlan {
 struct DeploymentPlanData {
     host: HostIdentity,
     target: DeploymentTarget,
-    mode: DeploymentMode,
     approval: ApprovalRequirement,
     storage: Option<StoragePreparationPlan>,
 }
@@ -117,25 +101,13 @@ impl TryFrom<DeploymentPlanData> for DeploymentPlan {
     type Error = PlanError;
 
     fn try_from(value: DeploymentPlanData) -> Result<Self, Self::Error> {
-        Self::new(
-            value.host,
-            value.target,
-            value.mode,
-            value.approval,
-            value.storage,
-        )
+        Self::new(value.host, value.target, value.approval, value.storage)
     }
 }
 
 impl fmt::Display for DeploymentPlan {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{}: {} ({})",
-            self.host.name(),
-            self.target,
-            self.mode
-        )
+        write!(formatter, "{}: {}", self.host.name(), self.target)
     }
 }
 
@@ -279,7 +251,6 @@ mod tests {
         DeploymentPlan::new(
             host(),
             DeploymentTarget::NixosFreshInstall,
-            DeploymentMode::Install,
             ApprovalRequirement::Required(ApprovalReason::StorageDestruction),
             Some(storage_plan()),
         )
@@ -294,7 +265,6 @@ mod tests {
             &[StageKind::PrepareStorage, StageKind::InstallNixos]
         );
         assert_eq!(plan.target(), DeploymentTarget::NixosFreshInstall);
-        assert_eq!(plan.mode(), DeploymentMode::Install);
         assert!(plan.storage().is_some());
         assert_eq!(
             plan.approval(),
@@ -307,7 +277,6 @@ mod tests {
         let plan = DeploymentPlan::new(
             host(),
             DeploymentTarget::NixosFreshInstall,
-            DeploymentMode::Install,
             ApprovalRequirement::NotRequired,
             None,
         )
@@ -321,7 +290,6 @@ mod tests {
         let plan = DeploymentPlan::new(
             host(),
             DeploymentTarget::NixosExistingAdoption,
-            DeploymentMode::Adopt,
             ApprovalRequirement::NotRequired,
             None,
         )
@@ -334,7 +302,6 @@ mod tests {
         let plan = DeploymentPlan::new(
             host(),
             DeploymentTarget::HomeManagerStandalone,
-            DeploymentMode::Activate,
             ApprovalRequirement::NotRequired,
             None,
         )
@@ -343,46 +310,11 @@ mod tests {
     }
 
     #[test]
-    fn mismatched_modes_are_rejected() {
-        let combinations = [
-            (
-                DeploymentMode::Install,
-                DeploymentTarget::NixosExistingAdoption,
-            ),
-            (
-                DeploymentMode::Install,
-                DeploymentTarget::HomeManagerStandalone,
-            ),
-            (DeploymentMode::Adopt, DeploymentTarget::NixosFreshInstall),
-            (
-                DeploymentMode::Adopt,
-                DeploymentTarget::HomeManagerStandalone,
-            ),
-            (
-                DeploymentMode::Activate,
-                DeploymentTarget::NixosFreshInstall,
-            ),
-            (
-                DeploymentMode::Activate,
-                DeploymentTarget::NixosExistingAdoption,
-            ),
-        ];
-        for (mode, target) in combinations {
-            assert_eq!(
-                DeploymentPlan::new(host(), target, mode, ApprovalRequirement::NotRequired, None),
-                Err(PlanError::ModeMismatch { mode, target }),
-                "{mode} against {target}"
-            );
-        }
-    }
-
-    #[test]
     fn storage_preparation_is_rejected_outside_fresh_install() {
         assert_eq!(
             DeploymentPlan::new(
                 host(),
                 DeploymentTarget::NixosExistingAdoption,
-                DeploymentMode::Adopt,
                 ApprovalRequirement::NotRequired,
                 Some(storage_plan()),
             ),
@@ -394,7 +326,6 @@ mod tests {
             DeploymentPlan::new(
                 host(),
                 DeploymentTarget::HomeManagerStandalone,
-                DeploymentMode::Activate,
                 ApprovalRequirement::NotRequired,
                 Some(storage_plan()),
             ),
@@ -410,7 +341,6 @@ mod tests {
             DeploymentPlan::new(
                 host(),
                 DeploymentTarget::NixosFreshInstall,
-                DeploymentMode::Install,
                 ApprovalRequirement::NotRequired,
                 Some(storage_plan()),
             ),
@@ -420,7 +350,6 @@ mod tests {
             DeploymentPlan::new(
                 host(),
                 DeploymentTarget::NixosFreshInstall,
-                DeploymentMode::Install,
                 ApprovalRequirement::Required(ApprovalReason::SystemChange),
                 Some(storage_plan()),
             ),
@@ -429,10 +358,10 @@ mod tests {
     }
 
     #[test]
-    fn plan_display_names_host_target_and_mode() {
+    fn plan_display_names_host_and_target() {
         assert_eq!(
             fresh_plan_with_storage().to_string(),
-            "ekpyrosis: nixos-fresh-install (install)"
+            "ekpyrosis: nixos-fresh-install"
         );
     }
 

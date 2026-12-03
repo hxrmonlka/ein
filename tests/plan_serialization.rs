@@ -8,7 +8,7 @@ use ein::domain::storage::{
     ByteSize, DevicePath, FilesystemKind, PartitionNumber, PartitionPlan, PlannedFilesystem,
     StoragePreparationPlan,
 };
-use ein::domain::target::{DeploymentMode, DeploymentTarget};
+use ein::domain::target::DeploymentTarget;
 
 fn host() -> HostIdentity {
     HostIdentity::new(HostName::try_from("ekpyrosis").unwrap())
@@ -40,7 +40,6 @@ fn fresh_plan() -> DeploymentPlan {
     DeploymentPlan::new(
         host(),
         DeploymentTarget::NixosFreshInstall,
-        DeploymentMode::Install,
         ApprovalRequirement::Required(ApprovalReason::StorageDestruction),
         Some(storage_plan()),
     )
@@ -51,7 +50,6 @@ fn adoption_plan() -> DeploymentPlan {
     DeploymentPlan::new(
         host(),
         DeploymentTarget::NixosExistingAdoption,
-        DeploymentMode::Adopt,
         ApprovalRequirement::NotRequired,
         None,
     )
@@ -62,7 +60,6 @@ fn home_manager_plan() -> DeploymentPlan {
     DeploymentPlan::new(
         HostIdentity::new(HostName::try_from("kobo").unwrap()),
         DeploymentTarget::HomeManagerStandalone,
-        DeploymentMode::Activate,
         ApprovalRequirement::NotRequired,
         None,
     )
@@ -109,7 +106,6 @@ fn fixture_plan_round_trips_without_loss() {
     let plan: DeploymentPlan = serde_json::from_value(original.clone()).unwrap();
     assert_eq!(plan.host().name().as_ref(), "ekpyrosis");
     assert_eq!(plan.target(), DeploymentTarget::NixosFreshInstall);
-    assert_eq!(plan.mode(), DeploymentMode::Install);
     assert_eq!(
         plan.approval(),
         ApprovalRequirement::Required(ApprovalReason::StorageDestruction)
@@ -148,25 +144,19 @@ fn fixture_plan_round_trips_without_loss() {
 }
 
 #[test]
-fn incompatible_target_mode_json_is_rejected() {
-    let raw = r#"{"host":{"name":"tanuki"},"target":"home-manager-standalone","mode":"adopt","approval":"not-required","storage":null,"stages":["activate-home-manager"]}"#;
-    assert!(serde_json::from_str::<DeploymentPlan>(raw).is_err());
-}
-
-#[test]
 fn storage_on_non_fresh_install_json_is_rejected() {
-    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-existing-adoption","mode":"adopt","approval":"not-required","storage":{"device":"/dev/sda","partitions":[{"number":1,"size":null,"label":null,"filesystem":null}]},"stages":["adopt-nixos"]}"#;
+    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-existing-adoption","approval":"not-required","storage":{"device":"/dev/sda","partitions":[{"number":1,"size":null,"label":null,"filesystem":null}]},"stages":["adopt-nixos"]}"#;
     assert!(serde_json::from_str::<DeploymentPlan>(raw).is_err());
 }
 
 #[test]
 fn unordered_partitions_json_is_rejected() {
-    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-fresh-install","mode":"install","approval":{"required":"storage-destruction"},"storage":{"device":"/dev/sda","partitions":[{"number":2,"size":null,"label":null,"filesystem":null},{"number":1,"size":null,"label":null,"filesystem":null}]},"stages":["prepare-storage","install-nixos"]}"#;
+    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-fresh-install","approval":{"required":"storage-destruction"},"storage":{"device":"/dev/sda","partitions":[{"number":2,"size":null,"label":null,"filesystem":null},{"number":1,"size":null,"label":null,"filesystem":null}]},"stages":["prepare-storage","install-nixos"]}"#;
     assert!(serde_json::from_str::<DeploymentPlan>(raw).is_err());
 }
 
 #[test]
 fn invalid_hostname_json_is_rejected() {
-    let raw = r#"{"host":{"name":"-bad-"},"target":"nixos-existing-adoption","mode":"adopt","approval":"not-required","storage":null,"stages":["adopt-nixos"]}"#;
+    let raw = r#"{"host":{"name":"-bad-"},"target":"nixos-existing-adoption","approval":"not-required","storage":null,"stages":["adopt-nixos"]}"#;
     assert!(serde_json::from_str::<DeploymentPlan>(raw).is_err());
 }
