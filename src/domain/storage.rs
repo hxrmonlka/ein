@@ -195,6 +195,8 @@ pub enum PartitionPathError {
     Device(#[from] DevicePathError),
     #[error("partition path must end with a partition number")]
     MissingNumber,
+    #[error("partition device reference must name the device before its -partN suffix")]
+    MissingIdentifier,
     #[error("partition numbers start at 1")]
     Zero,
     #[error("partition number must not have a leading zero")]
@@ -508,6 +510,9 @@ fn validate_by_id_or_path_partition(name: &str) -> Result<(), PartitionPathError
     let Some(index) = name.rfind("-part") else {
         return Err(PartitionPathError::MissingNumber);
     };
+    if index == 0 {
+        return Err(PartitionPathError::MissingIdentifier);
+    }
     validate_partition_digits(&name[index + "-part".len()..])
 }
 
@@ -1237,6 +1242,60 @@ mod tests {
             PartitionPath::try_from("/dev/sdaX1"),
             Err(PartitionPathError::UnknownForm { .. })
         ));
+    }
+
+    #[test]
+    fn rejects_empty_by_id_and_by_path_identifiers() {
+        for path in ["/dev/disk/by-id/-part1", "/dev/disk/by-path/-part1"] {
+            assert_eq!(
+                PartitionPath::try_from(path),
+                Err(PartitionPathError::MissingIdentifier),
+                "{path}"
+            );
+        }
+        // Valid identifiers of either family keep working.
+        assert!(
+            PartitionPath::try_from("/dev/disk/by-id/ata-WDC_WD40EFRX-68N32N0_WD-WCC7K3-part1")
+                .is_ok()
+        );
+        assert!(PartitionPath::try_from("/dev/disk/by-path/pci-0000:03:00.0-ata-1-part2").is_ok());
+    }
+
+    #[test]
+    fn rejects_malformed_by_id_and_by_path_suffixes() {
+        let rejected: [(&str, PartitionPathError); 7] = [
+            (
+                "/dev/disk/by-id/ata-WDC_WD40EFRX-part",
+                PartitionPathError::MissingNumber,
+            ),
+            (
+                "/dev/disk/by-id/ata-WDC_WD40EFRX-partx",
+                PartitionPathError::MissingNumber,
+            ),
+            (
+                "/dev/disk/by-id/ata-WDC_WD40EFRX-part0",
+                PartitionPathError::Zero,
+            ),
+            (
+                "/dev/disk/by-id/ata-WDC_WD40EFRX-part01",
+                PartitionPathError::LeadingZero,
+            ),
+            (
+                "/dev/disk/by-path/pci-0000:03:00.0-ata-1-part1q",
+                PartitionPathError::MissingNumber,
+            ),
+            (
+                "/dev/disk/by-path/pci-0000:03:00.0-ata-1-part-1",
+                PartitionPathError::MissingNumber,
+            ),
+            (
+                "/dev/disk/by-path/pci-0000:03:00.0-ata-1",
+                PartitionPathError::MissingNumber,
+            ),
+        ];
+        for (path, expected) in rejected {
+            assert_eq!(PartitionPath::try_from(path), Err(expected), "{path}");
+        }
     }
 
     #[test]
