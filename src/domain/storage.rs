@@ -235,8 +235,11 @@ pub enum StoragePlanError {
     Unordered { previous: u8, next: u8 },
 }
 
-/// Characters that dosfstools' mkfs.fat refuses in a volume label
-/// (validate_volume_label in src/common.c).
+/// Characters mkfs.fat refuses in a volume label
+/// (validate_volume_label in dosfstools src/common.c: bytes 0x22,
+/// 0x2A-0x2C, 0x2E, 0x2F, 0x3A-0x3F, 0x5B-0x5D, 0x7C; bytes below 0x20
+/// are refused separately and covered here by the control-character
+/// check).
 const VFAT_FORBIDDEN_LABEL_CHARACTERS: [char; 16] = [
     '"', '*', '+', ',', '.', '/', ':', ';', '<', '=', '>', '?', '[', '\\', ']', '|',
 ];
@@ -250,6 +253,8 @@ fn validate_filesystem_label(
     }
     match kind {
         FilesystemKind::Vfat => {
+            // Ein's own restriction, not a dosfstools limitation: see
+            // [`FilesystemKind::label_limit_bytes`].
             if let Some(character) = value
                 .chars()
                 .find(|character| !character.is_ascii() || character.is_control())
@@ -889,10 +894,23 @@ impl FilesystemKind {
     ///
     /// ext4 keeps the label in a fixed 16-byte superblock field
     /// (s_volume_name; e2label(8) and tune2fs(8) document it as
-    /// "16 characters" and would truncate longer input). btrfs accepts
-    /// labels of less than 256 bytes without newline characters
-    /// (mkfs.btrfs(8)). vfat stores 11 characters; dosfstools only
-    /// accepts ASCII input, so characters and bytes coincide there.
+    /// "16 characters" and would truncate longer input). btrfs stores
+    /// the label in a 256-byte superblock field; mkfs.btrfs rejects a
+    /// label whose byte length reaches BTRFS_LABEL_SIZE (256), so 255
+    /// bytes are the last accepted length (mkfs/main.c).
+    ///
+    /// vfat stores an 11-byte OEM-codepage label. dosfstools itself is
+    /// not ASCII-only: mkfs.fat converts the label from the locale
+    /// charset to a DOS codepage (default CP850, see --codepage) and
+    /// dies only when a character cannot be converted (mkfs.fat.c,
+    /// charconv.c).
+    ///
+    /// Ein nevertheless restricts vfat labels to ASCII as a deliberate
+    /// domain-model policy: ASCII bytes are identical in every codepage,
+    /// so the stored plan is byte-identical to the label that will end
+    /// up on disk regardless of the operator's locale or the selected
+    /// codepage. For ASCII, characters and bytes coincide, so the
+    /// 11-byte limit is also an 11-character limit.
     pub const fn label_limit_bytes(&self) -> usize {
         match self {
             Self::Ext4 => 16,
@@ -1576,17 +1594,57 @@ mod tests {
     #[test]
     fn btrfs_labels_stay_under_256_bytes_without_newlines() {
         let limit = FilesystemKind::Btrfs.label_limit_bytes();
-        assert!(FilesystemLabel::new(FilesystemKind::Btrfs, &"a".repeat(limit)).is_ok());
+        assert_eq!(limit, 255);
+
+        // 255 ASCII bytes are the maximum accepted length; 256 bytes are
+        // the first rejected one (mkfs.btrfs rejects strlen(label) >=
+        // BTRFS_LABEL_SIZE with BTRFS_LABEL_SIZE = 256).
+        let ascii_max = "a".repeat(limit);
+        assert_eq!(ascii_max.len(), 255);
+        assert!(FilesystemLabel::new(FilesystemKind::Btrfs, &ascii_max).is_ok());
+        let ascii_over = "a".repeat(limit + 1);
+        assert_eq!(ascii_over.len(), 256);
         assert_eq!(
-            FilesystemLabel::new(FilesystemKind::Btrfs, &"a".repeat(limit + 1)),
+            FilesystemLabel::new(FilesystemKind::Btrfs, &ascii_over),
             Err(FilesystemLabelError::TooLong {
                 kind: FilesystemKind::Btrfs,
                 limit_bytes: limit,
-                actual_bytes: limit + 1,
+                actual_bytes: 256,
             })
         );
-        let max_multibyte = "ä".repeat(limit / 2);
-        assert!(FilesystemLabel::new(FilesystemKind::Btrfs, &max_multibyte).is_ok());
+
+        // Multibyte input is measured in bytes: 127 two-byte characters
+        // reach 254 bytes and fit just below the maximum.
+        let below_max = "ä".repeat(limit / 2);
+        assert_eq!(below_max.len(), 254);
+        assert!(FilesystemLabel::new(FilesystemKind::Btrfs, &below_max).is_ok());
+
+        // 127 two-byte characters plus one ASCII byte reach exactly 255
+        // bytes and are still accepted.
+        let multibyte_max = format!("{below_max}a");
+        assert_eq!(multibyte_max.len(), 255);
+        assert!(FilesystemLabel::new(FilesystemKind::Btrfs, &multibyte_max).is_ok());
+
+        // 128 two-byte characters are the first rejected byte length:
+        // 256 bytes in only 128 characters, so character counts do not
+        // decide the boundary.
+        let first_rejected = "ä".repeat(128);
+        assert_eq!(first_rejected.len(), 256);
+        assert_eq!(first_rejected.chars().count(), 128);
+        assert_eq!(
+            FilesystemLabel::new(FilesystemKind::Btrfs, &first_rejected),
+            Err(FilesystemLabelError::TooLong {
+                kind: FilesystemKind::Btrfs,
+                limit_bytes: limit,
+                actual_bytes: 256,
+            })
+        );
+
+        // Nothing is truncated: the rejected label keeps its length.
+        assert_eq!(first_rejected, "ä".repeat(128));
+
+        // Newlines are rejected regardless of length (mkfs.btrfs(8):
+        // labels must not contain newline characters).
         assert_eq!(
             FilesystemLabel::new(FilesystemKind::Btrfs, "with\nnewline"),
             Err(FilesystemLabelError::InvalidCharacter {
@@ -1597,7 +1655,7 @@ mod tests {
     }
 
     #[test]
-    fn vfat_labels_follow_the_dosfstools_rules() {
+    fn vfat_labels_keep_the_dosfstools_character_and_length_rules() {
         let limit = FilesystemKind::Vfat.label_limit_bytes();
         assert!(FilesystemLabel::new(FilesystemKind::Vfat, &"a".repeat(limit)).is_ok());
         assert_eq!(
@@ -1632,10 +1690,28 @@ mod tests {
             FilesystemLabel::new(FilesystemKind::Vfat, "bad\ncontrol"),
             Err(FilesystemLabelError::InvalidCharacter { .. })
         ));
+    }
+
+    #[test]
+    fn vfat_labels_are_ascii_only_by_ein_policy() {
+        // dosfstools is not the reason: mkfs.fat converts the label from
+        // the locale charset to a DOS codepage (default CP850) and would
+        // accept a label like "mismatché" under it, emitting only its
+        // lowercase warning. Ein restricts vfat labels to ASCII
+        // deliberately, so the planned label is byte-identical to the
+        // on-disk label in every locale and codepage.
         assert!(matches!(
             FilesystemLabel::new(FilesystemKind::Vfat, "mismatché"),
             Err(FilesystemLabelError::InvalidCharacter { .. })
         ));
+        assert!(matches!(
+            FilesystemLabel::new(FilesystemKind::Vfat, "nö"),
+            Err(FilesystemLabelError::InvalidCharacter { .. })
+        ));
+
+        // The contract cuts both ways: ASCII labels stay accepted.
+        assert!(FilesystemLabel::new(FilesystemKind::Vfat, "ESP").is_ok());
+        assert!(FilesystemLabel::new(FilesystemKind::Vfat, "NO NAME").is_ok());
     }
 
     #[test]
