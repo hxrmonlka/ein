@@ -34,6 +34,9 @@ fn validate_uuid(value: &str) -> Result<String, UuidError> {
     Ok(value.to_ascii_lowercase())
 }
 
+const MBR_PARTUUID_LENGTH: usize = 11;
+const MBR_PARTUUID_SEPARATOR: usize = 8;
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum UuidError {
     #[error("UUID must have 36 characters")]
@@ -42,6 +45,107 @@ pub enum UuidError {
     Separator,
     #[error("UUID contains invalid character {character:?} at position {position}")]
     Character { character: char, position: usize },
+}
+
+/// A Linux PARTUUID identifies one partition of a partition table, as
+/// `/dev/disk/by-partuuid/` names it. It is distinct from
+/// [`FilesystemUuid`], which identifies a filesystem, not a partition.
+///
+/// Linux emits exactly two string forms (util-linux libblkid): GPT
+/// partitions carry a canonical lowercase dashed GUID, and MBR
+/// partitions carry the four-byte disk signature formatted as eight
+/// lowercase hex digits followed by the partition number formatted as
+/// two lowercase hex digits (`blkid_partition_gen_uuid` uses
+/// `"%08x-%02x"`). The two shapes are disjoint, so a validated value
+/// records its format without claiming anything about the partition
+/// table of any disk; the variant describes the identity string only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartitionUuidFormat {
+    /// GPT identity: the canonical string holds the lowercase dashed
+    /// GUID.
+    Gpt,
+    /// MBR identity: the disk signature and the partition number the
+    /// canonical string was built from.
+    Mbr { signature: u32, partition: u8 },
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PartitionUuidError {
+    #[error("GPT PARTUUID is not a valid GUID: {0}")]
+    Gpt(#[from] UuidError),
+    #[error("PARTUUID must be a 36-character GPT GUID or an 11-character MBR signature reference")]
+    Form,
+    #[error("MBR PARTUUID contains invalid character {character:?} at position {position}")]
+    MbrCharacter { character: char, position: usize },
+    #[error("MBR PARTUUID partition numbers start at 1")]
+    MbrZero,
+}
+
+/// Validates a PARTUUID string and builds its canonical form.
+///
+/// The same rules back [`PartitionUuid`] and the
+/// `/dev/disk/by-partuuid/` reference parser, so a reference can never
+/// pass path validation while the domain type cannot represent it.
+/// The MBR suffix is a partition number in two hex digits: blkid only
+/// emits two digits for partition numbers up to 255, and the domain
+/// models partition numbers as `u8`, so longer suffixes are rejected
+/// instead of being accepted unrepresentably.
+fn validate_partuuid(value: &str) -> Result<PartitionUuid, PartitionUuidError> {
+    let char_count = value.chars().count();
+    if char_count == 36 {
+        let guid = validate_uuid(value)?;
+        return Ok(PartitionUuid {
+            canonical: guid,
+            format: PartitionUuidFormat::Gpt,
+        });
+    }
+    if char_count == MBR_PARTUUID_LENGTH && value.chars().nth(8) == Some('-') {
+        return validate_mbr_partuuid(value);
+    }
+    Err(PartitionUuidError::Form)
+}
+
+fn validate_mbr_partuuid(value: &str) -> Result<PartitionUuid, PartitionUuidError> {
+    let mut signature = String::with_capacity(MBR_PARTUUID_SEPARATOR);
+    let mut suffix = String::with_capacity(2);
+    // Positions are character indices: the dispatch already established
+    // 11 characters with the separator at character position 8.
+    for (position, character) in value.chars().enumerate() {
+        match position {
+            0..=7 => signature.push(character),
+            8 => {}
+            9..=10 => suffix.push(character),
+            _ => return Err(PartitionUuidError::Form),
+        }
+    }
+    for (position, character) in signature.chars().enumerate() {
+        if !character.is_ascii_hexdigit() {
+            return Err(PartitionUuidError::MbrCharacter {
+                character,
+                position,
+            });
+        }
+    }
+    for (position, character) in suffix.chars().enumerate() {
+        if !character.is_ascii_hexdigit() {
+            return Err(PartitionUuidError::MbrCharacter {
+                character,
+                position: MBR_PARTUUID_SEPARATOR + 1 + position,
+            });
+        }
+    }
+    let signature = u32::from_str_radix(&signature, 16).expect("eight hex digits fit u32");
+    let partition = u8::from_str_radix(&suffix, 16).expect("two hex digits fit u8");
+    if partition == 0 {
+        return Err(PartitionUuidError::MbrZero);
+    }
+    Ok(PartitionUuid {
+        canonical: format!("{:08x}-{:02x}", signature, partition),
+        format: PartitionUuidFormat::Mbr {
+            signature,
+            partition,
+        },
+    })
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -408,18 +512,9 @@ fn validate_by_id_or_path_partition(name: &str) -> Result<(), PartitionPathError
 }
 
 fn validate_partuuid_reference(name: &str) -> Result<(), PartitionPathError> {
-    if validate_uuid(name).is_ok() {
-        return Ok(());
-    }
-    let bytes = name.as_bytes();
-    let is_mbr_signature = bytes.len() == 11
-        && bytes[8] == b'-'
-        && bytes[..8].iter().all(|byte| byte.is_ascii_hexdigit())
-        && bytes[9..].iter().all(|byte| byte.is_ascii_hexdigit());
-    if is_mbr_signature {
-        return Ok(());
-    }
-    Err(PartitionPathError::InvalidPartUuid(name.to_owned()))
+    validate_partuuid(name)
+        .map(|_| ())
+        .map_err(|_| PartitionPathError::InvalidPartUuid(name.to_owned()))
 }
 
 fn validate_partition_path(value: &str) -> Result<(), PartitionPathError> {
@@ -637,45 +732,54 @@ impl fmt::Display for FilesystemUuid {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct PartitionUuid(String);
+pub struct PartitionUuid {
+    /// Canonical form, as `/dev/disk/by-partuuid/` names the partition.
+    canonical: String,
+    format: PartitionUuidFormat,
+}
 
 impl PartitionUuid {
-    fn validate(value: &str) -> Result<String, UuidError> {
-        validate_uuid(value)
+    fn validate(value: &str) -> Result<Self, PartitionUuidError> {
+        validate_partuuid(value)
+    }
+
+    /// The validated format of this identity.
+    pub fn kind(&self) -> &PartitionUuidFormat {
+        &self.format
     }
 }
 
 impl TryFrom<&str> for PartitionUuid {
-    type Error = UuidError;
+    type Error = PartitionUuidError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Ok(Self(Self::validate(value)?))
+        Self::validate(value)
     }
 }
 
 impl TryFrom<String> for PartitionUuid {
-    type Error = UuidError;
+    type Error = PartitionUuidError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        Ok(Self(Self::validate(&value)?))
+        Self::validate(&value)
     }
 }
 
 impl From<PartitionUuid> for String {
     fn from(value: PartitionUuid) -> Self {
-        value.0
+        value.canonical
     }
 }
 
 impl AsRef<str> for PartitionUuid {
     fn as_ref(&self) -> &str {
-        &self.0
+        &self.canonical
     }
 }
 
 impl fmt::Display for PartitionUuid {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.canonical)
     }
 }
 
@@ -1519,8 +1623,151 @@ mod tests {
         );
         assert_eq!(
             PartitionUuid::try_from("123e4567-e89b-12d3-a456-42661417400"),
-            Err(UuidError::Length)
+            Err(PartitionUuidError::Form)
         );
+        assert_eq!(
+            PartitionUuid::try_from("123e4567-e89b-12d3-a45g-426614174000"),
+            Err(PartitionUuidError::Gpt(UuidError::Character {
+                character: 'g',
+                position: 22
+            }))
+        );
+    }
+
+    #[test]
+    fn partuuids_accept_gpt_and_mbr_forms() {
+        let gpt = PartitionUuid::try_from("123E4567-E89B-12D3-A456-426614174000").unwrap();
+        assert_eq!(gpt.as_ref(), "123e4567-e89b-12d3-a456-426614174000");
+        assert_eq!(gpt.kind(), &PartitionUuidFormat::Gpt);
+        assert_eq!(gpt.to_string(), "123e4567-e89b-12d3-a456-426614174000");
+
+        // blkid formats an MBR PARTUUID as "%08x-%02x": signature then
+        // partition number, both in lowercase hex. "1f" names partition
+        // 31, not a decimal suffix.
+        let mbr = PartitionUuid::try_from("1234abcd-01").unwrap();
+        assert_eq!(mbr.as_ref(), "1234abcd-01");
+        assert_eq!(
+            mbr.kind(),
+            &PartitionUuidFormat::Mbr {
+                signature: 0x1234abcd,
+                partition: 1
+            }
+        );
+        assert_eq!(
+            PartitionUuid::try_from("1234ABCD-1F").unwrap().as_ref(),
+            "1234abcd-1f"
+        );
+        let last = PartitionUuid::try_from("ffffffff-ff").unwrap();
+        assert_eq!(
+            last.kind(),
+            &PartitionUuidFormat::Mbr {
+                signature: 0xffffffff,
+                partition: 255
+            }
+        );
+        assert_eq!(last.as_ref(), "ffffffff-ff");
+    }
+
+    #[test]
+    fn partuuids_reject_malformed_mbr_references() {
+        // Partition numbers start at 1.
+        assert_eq!(
+            PartitionUuid::try_from("1234abcd-00"),
+            Err(PartitionUuidError::MbrZero)
+        );
+        // Non-hex characters are reported at their position: the suffix
+        // starts after the separator at position 8.
+        assert_eq!(
+            PartitionUuid::try_from("1234abcd-0g"),
+            Err(PartitionUuidError::MbrCharacter {
+                character: 'g',
+                position: 10
+            })
+        );
+        assert_eq!(
+            PartitionUuid::try_from("1234567ä-01"),
+            Err(PartitionUuidError::MbrCharacter {
+                character: 'ä',
+                position: 7
+            })
+        );
+        // Everything else that is neither a 36-character GUID nor an
+        // 11-character MBR reference is rejected as a whole.
+        assert_eq!(
+            PartitionUuid::try_from("1234abcd"),
+            Err(PartitionUuidError::Form)
+        );
+        assert_eq!(
+            PartitionUuid::try_from("1234abcd-012"),
+            Err(PartitionUuidError::Form)
+        );
+        assert_eq!(
+            PartitionUuid::try_from("1234abcd-1"),
+            Err(PartitionUuidError::Form)
+        );
+        assert_eq!(
+            PartitionUuid::try_from("1234abcd_01"),
+            Err(PartitionUuidError::Form)
+        );
+    }
+
+    #[test]
+    fn partuuid_paths_and_domain_representations_agree() {
+        // Every reference the path parser accepts must be representable
+        // as a PartitionUuid, and vice versa; the same validator backs
+        // both.
+        let accepted = [
+            "123e4567-e89b-12d3-a456-426614174000",
+            "1234abcd-01",
+            "1234abcd-ff",
+        ];
+        for reference in accepted {
+            let path = format!("/dev/disk/by-partuuid/{reference}");
+            assert!(
+                PartitionPath::try_from(path.as_str()).is_ok(),
+                "{reference}"
+            );
+            assert!(PartitionUuid::try_from(reference).is_ok(), "{reference}");
+        }
+        let rejected = [
+            "not-a-uuid",
+            "1234abcd-00",
+            "1234abcd-0g",
+            "1234abcd-012",
+            "123e4567-e89b-12d3-a456-42661417400",
+        ];
+        for reference in rejected {
+            let path = format!("/dev/disk/by-partuuid/{reference}");
+            assert_eq!(
+                PartitionPath::try_from(path.as_str()),
+                Err(PartitionPathError::InvalidPartUuid(reference.to_owned())),
+                "{reference}"
+            );
+            assert!(PartitionUuid::try_from(reference).is_err(), "{reference}");
+        }
+    }
+
+    #[test]
+    fn partition_plan_round_trips_mbr_partuuid() {
+        let plan = PartitionPlan::new(
+            PartitionNumber::try_from(1).unwrap(),
+            None,
+            Some(PartitionUuid::try_from("1234ABCD-01").unwrap()),
+            None,
+            None,
+        );
+        let restored: PartitionPlan =
+            serde_json::from_value(serde_json::to_value(&plan).unwrap()).unwrap();
+        assert_eq!(restored, plan);
+        assert_eq!(restored.part_uuid().unwrap().as_ref(), "1234abcd-01");
+        let invalid: Result<PartitionPlan, _> = serde_json::from_value(serde_json::json!({
+            "number": 1,
+            "size": null,
+            "partuuid": "1234abcd-00",
+            "label": null,
+            "filesystem": null,
+        }));
+        assert!(invalid.is_err());
     }
 
     #[test]
@@ -1539,6 +1786,11 @@ mod tests {
         let round_tripped: PartitionUuid =
             serde_json::from_value(serde_json::to_value(&part_uuid).unwrap()).unwrap();
         assert_eq!(round_tripped, part_uuid);
+
+        let mbr_part_uuid = PartitionUuid::try_from("1234abcd-01").unwrap();
+        let round_tripped: PartitionUuid =
+            serde_json::from_value(serde_json::to_value(&mbr_part_uuid).unwrap()).unwrap();
+        assert_eq!(round_tripped, mbr_part_uuid);
 
         let filesystem_uuid = uuid("123e4567-e89b-12d3-a456-426614174000");
         let round_tripped: FilesystemUuid =
