@@ -3,6 +3,11 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+/// GPT partition names occupy a 72-byte UTF-16LE field, so a label is
+/// limited to 36 UTF-16 code units. The limit counts code units, not
+/// Unicode scalar values or UTF-8 bytes: one supplementary-plane
+/// character consumes two code units while one BMP character consumes
+/// one.
 pub const MAX_PARTITION_LABEL_LENGTH: usize = 36;
 
 fn validate_uuid(value: &str) -> Result<String, UuidError> {
@@ -60,7 +65,7 @@ pub enum FilesystemLabelError {
 pub enum PartitionLabelError {
     #[error("partition label is empty")]
     Empty,
-    #[error("partition label exceeds {MAX_PARTITION_LABEL_LENGTH} characters")]
+    #[error("partition label exceeds {MAX_PARTITION_LABEL_LENGTH} UTF-16 code units")]
     TooLong,
     #[error("partition label contains a control character")]
     ControlCharacter,
@@ -94,8 +99,14 @@ pub enum PartitionPathError {
     UnknownForm { name: String },
     #[error("invalid PARTUUID reference {0:?}")]
     InvalidPartUuid(String),
-    #[error("PARTLABEL references are limited to {MAX_PARTITION_LABEL_LENGTH} characters")]
+    #[error("PARTLABEL references are limited to {MAX_PARTITION_LABEL_LENGTH} UTF-16 code units")]
     PartLabelTooLong,
+    #[error("PARTLABEL reference {0:?} contains a malformed \\x escape")]
+    PartLabelMalformedEscape(String),
+    #[error("PARTLABEL reference {0:?} does not decode to a valid UTF-8 partition label")]
+    PartLabelNotUtf8(String),
+    #[error("PARTLABEL reference {0:?} decodes to a label with a control character")]
+    PartLabelControlCharacter(String),
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -179,11 +190,86 @@ fn validate_partition_label(value: &str) -> Result<(), PartitionLabelError> {
     if value.is_empty() {
         return Err(PartitionLabelError::Empty);
     }
-    if value.chars().count() > MAX_PARTITION_LABEL_LENGTH {
+    if value.encode_utf16().count() > MAX_PARTITION_LABEL_LENGTH {
         return Err(PartitionLabelError::TooLong);
     }
     if value.chars().any(char::is_control) {
         return Err(PartitionLabelError::ControlCharacter);
+    }
+    Ok(())
+}
+
+/// Decodes the escaped bytes of a `/dev/disk/by-partlabel/` path
+/// component back into the bytes of the partition label it names.
+///
+/// udev derives the symlink name from the UTF-8 rendering of the GPT
+/// label with `blkid_encode_string()`, which copies valid UTF-8
+/// sequences through unchanged and escapes `\` and every byte outside
+/// its ASCII allow-list as `\xNN`. A raw backslash therefore only ever
+/// starts such an escape, and one escape always yields exactly one
+/// label byte (util-linux libblkid/src/encode.c).
+fn decode_partlabel_reference(name: &str) -> Result<Vec<u8>, PartitionPathError> {
+    let bytes = name.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] != b'\\' {
+            decoded.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        if index + 4 > bytes.len() || bytes[index + 1] != b'x' {
+            return Err(PartitionPathError::PartLabelMalformedEscape(
+                name.to_owned(),
+            ));
+        }
+        let (high, low) = match (
+            hex_digit_value(bytes[index + 2]),
+            hex_digit_value(bytes[index + 3]),
+        ) {
+            (Some(high), Some(low)) => (high, low),
+            _ => {
+                return Err(PartitionPathError::PartLabelMalformedEscape(
+                    name.to_owned(),
+                ));
+            }
+        };
+        decoded.push(high * 16 + low);
+        index += 4;
+    }
+    Ok(decoded)
+}
+
+fn hex_digit_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Validates the name of a `/dev/disk/by-partlabel/` reference.
+///
+/// The path component and the stored GPT label are not interchangeable:
+/// the component is the escaped rendering of the label's UTF-8 form, so
+/// it must be decoded (see [`decode_partlabel_reference`]) before the
+/// [`PartitionLabel`] rules apply. Decoded labels must be valid UTF-8,
+/// must not contain control characters, and must fit the 36 UTF-16
+/// code-unit limit. Characters such as spaces arrive escaped as
+/// `\xNN` and are legal once decoded; the decoded bytes themselves are
+/// never rewritten or truncated.
+fn validate_partlabel_reference(name: &str) -> Result<(), PartitionPathError> {
+    let decoded = decode_partlabel_reference(name)?;
+    let label = String::from_utf8(decoded)
+        .map_err(|_| PartitionPathError::PartLabelNotUtf8(name.to_owned()))?;
+    if label.chars().any(char::is_control) {
+        return Err(PartitionPathError::PartLabelControlCharacter(
+            name.to_owned(),
+        ));
+    }
+    if label.encode_utf16().count() > MAX_PARTITION_LABEL_LENGTH {
+        return Err(PartitionPathError::PartLabelTooLong);
     }
     Ok(())
 }
@@ -344,13 +430,7 @@ fn validate_partition_path(value: &str) -> Result<(), PartitionPathError> {
     if components.len() == 3 && components[0] == "disk" {
         match components[1] {
             "by-partuuid" => return validate_partuuid_reference(name),
-            "by-partlabel" => {
-                return if name.chars().count() > MAX_PARTITION_LABEL_LENGTH {
-                    Err(PartitionPathError::PartLabelTooLong)
-                } else {
-                    Ok(())
-                };
-            }
+            "by-partlabel" => return validate_partlabel_reference(name),
             "by-uuid" | "by-label" => return Err(PartitionPathError::MissingNumber),
             "by-id" | "by-path" => return validate_by_id_or_path_partition(name),
             _ => {}
@@ -1089,6 +1169,150 @@ mod tests {
         let exact = "a".repeat(MAX_PARTITION_LABEL_LENGTH);
         assert!(
             PartitionPath::try_from(format!("/dev/disk/by-partlabel/{exact}").as_str()).is_ok()
+        );
+    }
+
+    #[test]
+    fn partition_labels_measure_length_in_utf16_code_units() {
+        // 36 ASCII code units: accepted; one more is rejected.
+        let ascii_exact = "a".repeat(MAX_PARTITION_LABEL_LENGTH);
+        assert!(PartitionLabel::try_from(ascii_exact.as_str()).is_ok());
+        let ascii_over = "a".repeat(MAX_PARTITION_LABEL_LENGTH + 1);
+        assert_eq!(
+            PartitionLabel::try_from(ascii_over.as_str()),
+            Err(PartitionLabelError::TooLong)
+        );
+
+        // A supplementary-plane character consumes two UTF-16 code units:
+        // 18 of them fill the limit exactly, 19 exceed it.
+        let surrogate_exact = "\u{1F600}".repeat(18);
+        assert_eq!(
+            surrogate_exact.encode_utf16().count(),
+            MAX_PARTITION_LABEL_LENGTH
+        );
+        assert!(PartitionLabel::try_from(surrogate_exact.as_str()).is_ok());
+        let surrogate_over = "\u{1F600}".repeat(19);
+        assert_eq!(
+            surrogate_over.encode_utf16().count(),
+            MAX_PARTITION_LABEL_LENGTH + 2
+        );
+        assert_eq!(
+            PartitionLabel::try_from(surrogate_over.as_str()),
+            Err(PartitionLabelError::TooLong)
+        );
+
+        // 36 Unicode scalar values, 72 UTF-16 code units: rejected even
+        // though the scalar count is within the limit.
+        let scalar_bait = "\u{1F600}".repeat(MAX_PARTITION_LABEL_LENGTH);
+        assert_eq!(scalar_bait.chars().count(), MAX_PARTITION_LABEL_LENGTH);
+        assert_eq!(
+            PartitionLabel::try_from(scalar_bait.as_str()),
+            Err(PartitionLabelError::TooLong)
+        );
+
+        // BMP characters outside ASCII consume one code unit but several
+        // bytes: the limit is not a byte count.
+        let bmp_max = "\u{65E5}".repeat(MAX_PARTITION_LABEL_LENGTH);
+        assert_eq!(bmp_max.len(), 3 * MAX_PARTITION_LABEL_LENGTH);
+        assert!(PartitionLabel::try_from(bmp_max.as_str()).is_ok());
+        let multibyte_within = format!("{}ä", "\u{65E5}".repeat(MAX_PARTITION_LABEL_LENGTH - 1));
+        assert_eq!(
+            multibyte_within.encode_utf16().count(),
+            MAX_PARTITION_LABEL_LENGTH
+        );
+        assert!(PartitionLabel::try_from(multibyte_within.as_str()).is_ok());
+    }
+
+    #[test]
+    fn partlabel_references_decode_udev_escapes() {
+        // udev renders a space as \x20: the decoded label "nixos root"
+        // is a valid 10-code-unit label.
+        assert_eq!(
+            decode_partlabel_reference(r"nixos\x20root").unwrap(),
+            b"nixos root"
+        );
+        assert!(PartitionPath::try_from("/dev/disk/by-partlabel/nixos\\x20root").is_ok());
+        // An escaped backslash yields one backslash byte, and decoding
+        // never reprocesses its own output.
+        assert_eq!(decode_partlabel_reference(r"a\x5cb").unwrap(), b"a\\b");
+        assert_eq!(
+            decode_partlabel_reference(r"a\x5cx20b").unwrap(),
+            b"a\\x20b"
+        );
+        assert!(PartitionPath::try_from("/dev/disk/by-partlabel/a\\x5cb").is_ok());
+
+        // Escapes that udev could not have produced are rejected.
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-partlabel/foo\\xzz"),
+            Err(PartitionPathError::PartLabelMalformedEscape(
+                r"foo\xzz".to_owned()
+            ))
+        );
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-partlabel/foo\\"),
+            Err(PartitionPathError::PartLabelMalformedEscape(
+                r"foo\".to_owned()
+            ))
+        );
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-partlabel/foo\\x2"),
+            Err(PartitionPathError::PartLabelMalformedEscape(
+                r"foo\x2".to_owned()
+            ))
+        );
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-partlabel/foo\\X41"),
+            Err(PartitionPathError::PartLabelMalformedEscape(
+                r"foo\X41".to_owned()
+            ))
+        );
+
+        // Decoded bytes must form a UTF-8 label and must not smuggle in
+        // control characters.
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-partlabel/\\xff\\xfe"),
+            Err(PartitionPathError::PartLabelNotUtf8(r"\xff\xfe".to_owned()))
+        );
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-partlabel/a\\x0ab"),
+            Err(PartitionPathError::PartLabelControlCharacter(
+                r"a\x0ab".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn partlabel_references_measure_the_decoded_label_in_utf16_code_units() {
+        let ascii_exact = "a".repeat(MAX_PARTITION_LABEL_LENGTH);
+        assert!(
+            PartitionPath::try_from(format!("/dev/disk/by-partlabel/{ascii_exact}").as_str())
+                .is_ok()
+        );
+        let ascii_over = "a".repeat(MAX_PARTITION_LABEL_LENGTH + 1);
+        assert_eq!(
+            PartitionPath::try_from(format!("/dev/disk/by-partlabel/{ascii_over}").as_str()),
+            Err(PartitionPathError::PartLabelTooLong)
+        );
+
+        // 18 supplementary-plane characters fit (36 code units), 19 do
+        // not (38), even though their UTF-8 components are only 72 and
+        // 76 bytes.
+        let surrogate_exact = "\u{1F600}".repeat(18);
+        assert!(
+            PartitionPath::try_from(format!("/dev/disk/by-partlabel/{surrogate_exact}").as_str())
+                .is_ok()
+        );
+        let surrogate_over = "\u{1F600}".repeat(19);
+        assert_eq!(
+            PartitionPath::try_from(format!("/dev/disk/by-partlabel/{surrogate_over}").as_str()),
+            Err(PartitionPathError::PartLabelTooLong)
+        );
+
+        // 36 BMP scalar values consume 36 code units despite a 108-byte
+        // component.
+        let bmp_max = "\u{65E5}".repeat(MAX_PARTITION_LABEL_LENGTH);
+        assert!(
+            PartitionPath::try_from(format!("/dev/disk/by-partlabel/{bmp_max}").as_str()).is_ok()
         );
     }
 
