@@ -211,6 +211,10 @@ pub enum PartitionPathError {
     PartLabelMalformedEscape(String),
     #[error("PARTLABEL reference {0:?} does not decode to a valid UTF-8 partition label")]
     PartLabelNotUtf8(String),
+    #[error(
+        "PARTLABEL reference {0:?} is not the canonical blkid_encode_string() rendering of a partition label"
+    )]
+    PartLabelNotCanonical(String),
     #[error("PARTLABEL reference {0:?} decodes to a label with a control character")]
     PartLabelControlCharacter(String),
 }
@@ -319,6 +323,11 @@ fn validate_partition_label(value: &str) -> Result<(), PartitionLabelError> {
 /// its ASCII allow-list as `\xNN`. A raw backslash therefore only ever
 /// starts such an escape, and one escape always yields exactly one
 /// label byte (util-linux libblkid/src/encode.c).
+///
+/// Decoding alone does not establish that a component is such an
+/// encoding: every unescaped byte is copied as-is, so a component can
+/// decode to a label even though udev would have escaped parts of it.
+/// [`validate_partlabel_reference`] checks canonicality by re-encoding.
 fn decode_partlabel_reference(name: &str) -> Result<Vec<u8>, PartitionPathError> {
     let bytes = name.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
@@ -360,20 +369,153 @@ fn hex_digit_value(byte: u8) -> Option<u8> {
     }
 }
 
+/// Bytes the encoder copies verbatim in addition to ASCII letters and
+/// digits (`is_whitelisted` in util-linux libblkid/src/encode.c;
+/// `blkid_encode_string()` passes no extra allow-list).
+const PARTLABEL_ENCODER_VERBATIM_BYTES: &[u8] = b"#+-.:=@_";
+
+fn partlabel_encoder_copies_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || PARTLABEL_ENCODER_VERBATIM_BYTES.contains(&byte)
+}
+
+/// Returns the length of the UTF-8 sequence starting at `bytes` when
+/// the encoder's own validator accepts it, and `None` otherwise.
+///
+/// Port of `utf8_encoded_valid_unichar` (util-linux
+/// libblkid/src/encode.c). This is deliberately not
+/// `str::from_utf8`: upstream also rejects the noncharacters
+/// U+FDD0..U+FDEF and U+*FFFE/U+*FFFF, overlong forms, and surrogate
+/// values, and the encoder escapes the bytes of rejected sequences
+/// individually instead of copying them through.
+fn blkid_utf8_sequence_len(bytes: &[u8]) -> Option<usize> {
+    let lead = *bytes.first()?;
+    let expected_len = match lead {
+        0x00..=0x7f => return Some(1),
+        lead if (lead & 0xe0) == 0xc0 => 2,
+        lead if (lead & 0xf0) == 0xe0 => 3,
+        lead if (lead & 0xf8) == 0xf0 => 4,
+        lead if (lead & 0xfc) == 0xf8 => 5,
+        lead if (lead & 0xfe) == 0xfc => 6,
+        _ => return None,
+    };
+    // Upstream validates a NUL-terminated string, so fewer remaining
+    // bytes than the expected length fail the validator.
+    if bytes.len() < expected_len {
+        return None;
+    }
+    let sequence = &bytes[..expected_len];
+    // Every byte of the expected sequence must have its high bit set.
+    if sequence.iter().any(|byte| (byte & 0x80) != 0x80) {
+        return None;
+    }
+    let mut unichar: u32 = match expected_len {
+        2 => (sequence[0] & 0x1f) as u32,
+        3 => (sequence[0] & 0x0f) as u32,
+        4 => (sequence[0] & 0x07) as u32,
+        5 => (sequence[0] & 0x03) as u32,
+        _ => (sequence[0] & 0x01) as u32,
+    };
+    for &byte in &sequence[1..] {
+        if (byte & 0xc0) != 0x80 {
+            return None;
+        }
+        unichar <<= 6;
+        unichar |= u32::from(byte & 0x3f);
+    }
+    // The decoded value must need exactly the observed length, which
+    // rejects overlong forms (upstream
+    // `utf8_unichar_to_encoded_len`).
+    let canonical_len = if unichar < 0x80 {
+        1
+    } else if unichar < 0x800 {
+        2
+    } else if unichar < 0x10000 {
+        3
+    } else if unichar < 0x200000 {
+        4
+    } else if unichar < 0x4000000 {
+        5
+    } else {
+        6
+    };
+    if canonical_len != expected_len {
+        return None;
+    }
+    // The value must stay inside the range upstream accepts
+    // (`utf8_unichar_valid_range`): Unicode scalar values without
+    // surrogates or noncharacters. Five- and six-byte forms exceed the
+    // scalar limit and are rejected here as well.
+    if unichar > 0x10ffff
+        || (unichar & 0xfffff800) == 0xd800
+        || (0xfdd0..0xfdf0).contains(&unichar)
+        || (unichar & 0xffff) == 0xffff
+    {
+        return None;
+    }
+    Some(expected_len)
+}
+
+/// Re-encodes a decoded label with the behavior of libblkid's
+/// `blkid_encode_string()` (util-linux libblkid/src/encode.c): bytes
+/// on the allow-list are copied verbatim, backslash and every other
+/// ASCII byte are escaped as lowercase `\xNN`, and multibyte sequences
+/// its UTF-8 validator accepts are copied through unchanged.
+fn encode_partlabel_reference(label: &str) -> String {
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let bytes = label.as_bytes();
+    let mut encoded = String::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if let Some(sequence_len) = blkid_utf8_sequence_len(&bytes[index..]) {
+            if sequence_len > 1 {
+                let sequence = &bytes[index..index + sequence_len];
+                encoded.push_str(std::str::from_utf8(sequence).expect("validated UTF-8 sequence"));
+                index += sequence_len;
+                continue;
+            }
+        }
+        let byte = bytes[index];
+        if byte == b'\\' || !partlabel_encoder_copies_byte(byte) {
+            // Upstream escapes through snprintf("\\x%02x"), which uses
+            // lowercase hexadecimal digits.
+            encoded.push('\\');
+            encoded.push('x');
+            encoded.push(HEX_DIGITS[usize::from(byte >> 4)] as char);
+            encoded.push(HEX_DIGITS[usize::from(byte & 0x0f)] as char);
+        } else {
+            encoded.push(byte as char);
+        }
+        index += 1;
+    }
+    encoded
+}
+
 /// Validates the name of a `/dev/disk/by-partlabel/` reference.
 ///
 /// The path component and the stored GPT label are not interchangeable:
-/// the component is the escaped rendering of the label's UTF-8 form, so
-/// it must be decoded (see [`decode_partlabel_reference`]) before the
-/// [`PartitionLabel`] rules apply. Decoded labels must be valid UTF-8,
-/// must not contain control characters, and must fit the 36 UTF-16
-/// code-unit limit. Characters such as spaces arrive escaped as
-/// `\xNN` and are legal once decoded; the decoded bytes themselves are
-/// never rewritten or truncated.
+/// the component must be the canonical `blkid_encode_string()`
+/// rendering of the label's UTF-8 form. systemd binds the libblkid
+/// encoder for `ID_PART_ENTRY_NAME` and the standard storage rules link
+/// `disk/by-partlabel/$env{ID_PART_ENTRY_NAME}` for GPT partitions, so
+/// a reference that merely decodes to something label-shaped does not
+/// name a symlink udev would create. The component is decoded (see
+/// [`decode_partlabel_reference`]), re-encoded with upstream-equivalent
+/// behavior (see [`encode_partlabel_reference`]), and the result must
+/// equal the original component byte for byte: raw bytes the encoder
+/// would have escaped, escapes of bytes the encoder would have copied
+/// verbatim, and uppercase escape digits all fail this comparison as
+/// [`PartitionPathError::PartLabelNotCanonical`]. The decoded label is
+/// never rewritten or truncated: it must be valid UTF-8, must not
+/// contain control characters, and must fit the 36 UTF-16 code-unit
+/// limit of [`PartitionLabel`]. Characters such as spaces arrive
+/// escaped as `\xNN` and are legal once decoded.
 fn validate_partlabel_reference(name: &str) -> Result<(), PartitionPathError> {
     let decoded = decode_partlabel_reference(name)?;
     let label = String::from_utf8(decoded)
         .map_err(|_| PartitionPathError::PartLabelNotUtf8(name.to_owned()))?;
+    if encode_partlabel_reference(&label) != name {
+        return Err(PartitionPathError::PartLabelNotCanonical(name.to_owned()));
+    }
     if label.chars().any(char::is_control) {
         return Err(PartitionPathError::PartLabelControlCharacter(
             name.to_owned(),
@@ -1460,6 +1602,118 @@ mod tests {
                 r"a\x0ab".to_owned()
             ))
         );
+    }
+
+    #[test]
+    fn partlabel_references_accept_verbatim_allowlist_components() {
+        // is_whitelisted copies ASCII letters, digits and # + - . : = @
+        // _ unchanged, so a raw component over those bytes is already
+        // canonical.
+        assert!(PartitionPath::try_from("/dev/disk/by-partlabel/nixos-root").is_ok());
+        assert!(PartitionPath::try_from("/dev/disk/by-partlabel/ESP_2.3").is_ok());
+        assert!(PartitionPath::try_from("/dev/disk/by-partlabel/a#b+c:d=e@f.g-h_i").is_ok());
+        // Valid multibyte UTF-8 sequences are copied through unchanged
+        // rather than escaped byte by byte.
+        assert!(PartitionPath::try_from("/dev/disk/by-partlabel/日本語").is_ok());
+    }
+
+    #[test]
+    fn partlabel_references_reject_raw_bytes_the_encoder_escapes() {
+        // None of these ASCII bytes is on the allow-list, so udev would
+        // have escaped them and the raw components are not canonical.
+        for raw in ["a?b", "a\"b", "a%b", "a(b"] {
+            assert_eq!(
+                PartitionPath::try_from(format!("/dev/disk/by-partlabel/{raw}").as_str()),
+                Err(PartitionPathError::PartLabelNotCanonical(raw.to_owned())),
+                "{raw}"
+            );
+        }
+        // The canonical escaped forms of the same labels are accepted.
+        assert!(PartitionPath::try_from("/dev/disk/by-partlabel/a\\x3fb").is_ok());
+        assert!(PartitionPath::try_from("/dev/disk/by-partlabel/a\\x22b").is_ok());
+        assert!(PartitionPath::try_from("/dev/disk/by-partlabel/a\\x25b").is_ok());
+        assert!(PartitionPath::try_from("/dev/disk/by-partlabel/a\\x28b").is_ok());
+
+        // A raw backslash is rejected before canonicality even applies:
+        // the decoder only accepts `\xNN` after a backslash.
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-partlabel/a\\b"),
+            Err(PartitionPathError::PartLabelMalformedEscape(
+                r"a\b".to_owned()
+            ))
+        );
+        // Its canonical escaped representation is accepted.
+        assert!(PartitionPath::try_from("/dev/disk/by-partlabel/a\\x5cb").is_ok());
+    }
+
+    #[test]
+    fn partlabel_references_reject_escapes_of_verbatim_bytes() {
+        // The encoder copies '-', '_' and 'A' verbatim, so escaping
+        // them is non-canonical even though the escapes decode
+        // cleanly.
+        for reference in [r"a\x2db", r"a\x5fb", r"a\x41b"] {
+            assert_eq!(
+                PartitionPath::try_from(format!("/dev/disk/by-partlabel/{reference}").as_str()),
+                Err(PartitionPathError::PartLabelNotCanonical(
+                    reference.to_owned()
+                )),
+                "{reference}"
+            );
+        }
+    }
+
+    #[test]
+    fn partlabel_references_reject_uppercase_escape_digits() {
+        // The encoder escapes through snprintf("\\x%02x"), which emits
+        // lowercase hexadecimal digits, so uppercase digits differ from
+        // the canonical rendering.
+        for reference in [r"a\x3Fb", r"a\x2Eb", r"a\x5Cb"] {
+            assert_eq!(
+                PartitionPath::try_from(format!("/dev/disk/by-partlabel/{reference}").as_str()),
+                Err(PartitionPathError::PartLabelNotCanonical(
+                    reference.to_owned()
+                )),
+                "{reference}"
+            );
+        }
+    }
+
+    #[test]
+    fn partlabel_references_reject_escaped_multibyte_utf8() {
+        // U+65E5 is a valid multibyte sequence the encoder copies
+        // through unchanged, so escaping its three bytes is not
+        // canonical.
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-partlabel/\\xe6\\x97\\xa5"),
+            Err(PartitionPathError::PartLabelNotCanonical(
+                r"\xe6\x97\xa5".to_owned()
+            ))
+        );
+        // The raw form of the same label is accepted.
+        assert!(PartitionPath::try_from("/dev/disk/by-partlabel/日").is_ok());
+    }
+
+    #[test]
+    fn partlabel_references_follow_the_encoder_utf8_validation() {
+        // The encoder's validator is stricter than UTF-8 validity: it
+        // also rejects the noncharacters U+FDD0..U+FDEF and
+        // U+*FFFE/U+*FFFF, escaping their bytes individually. A raw
+        // component containing such a character is therefore not
+        // canonical, while its escaped form is.
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-partlabel/\u{FDD0}"),
+            Err(PartitionPathError::PartLabelNotCanonical(
+                "\u{FDD0}".to_owned()
+            ))
+        );
+        assert!(PartitionPath::try_from("/dev/disk/by-partlabel/\\xef\\xb7\\x90").is_ok());
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-partlabel/\u{1FFFF}"),
+            Err(PartitionPathError::PartLabelNotCanonical(
+                "\u{1FFFF}".to_owned()
+            ))
+        );
+        assert!(PartitionPath::try_from("/dev/disk/by-partlabel/\\xf0\\x9f\\xbf\\xbf").is_ok());
     }
 
     #[test]
