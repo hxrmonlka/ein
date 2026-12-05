@@ -47,18 +47,19 @@ pub enum UuidError {
     Character { character: char, position: usize },
 }
 
-/// A Linux PARTUUID identifies one partition of a partition table, as
-/// `/dev/disk/by-partuuid/` names it. It is distinct from
-/// [`FilesystemUuid`], which identifies a filesystem, not a partition.
+/// The string forms a Linux PARTUUID identity can take. A PARTUUID
+/// identifies one partition of a partition table and is distinct from
+/// a filesystem UUID.
 ///
-/// Linux emits exactly two string forms (util-linux libblkid): GPT
-/// partitions carry a canonical lowercase dashed GUID, and MBR
-/// partitions carry the four-byte disk signature formatted as eight
-/// lowercase hex digits followed by the partition number formatted as
-/// two lowercase hex digits (`blkid_partition_gen_uuid` uses
-/// `"%08x-%02x"`). The two shapes are disjoint, so a validated value
-/// records its format without claiming anything about the partition
-/// table of any disk; the variant describes the identity string only.
+/// libblkid emits exactly two string forms: GPT partitions carry a
+/// canonical lowercase dashed GUID, and MBR (dos) partitions carry the
+/// four-byte disk signature formatted as eight lowercase hex digits
+/// followed by the partition number formatted as two lowercase hex
+/// digits (`blkid_partition_gen_uuid` uses `"%08x-%02x"`, and runs
+/// only when the probed disk signature is non-zero). The two shapes
+/// are disjoint, so a validated value records its format without
+/// claiming anything about the partition table of any disk; the
+/// variant describes the identity string only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PartitionUuidFormat {
     /// GPT identity: the canonical string holds the lowercase dashed
@@ -83,9 +84,14 @@ pub enum PartitionUuidError {
 
 /// Validates a PARTUUID string and builds its canonical form.
 ///
-/// The same rules back [`PartitionUuid`] and the
-/// `/dev/disk/by-partuuid/` reference parser, so a reference can never
-/// pass path validation while the domain type cannot represent it.
+/// This is the domain-identity validator: it decides which identity
+/// strings [`PartitionUuid`] can represent, independently of whether a
+/// standard udev rule exposes a symlink for the identity. The
+/// `/dev/disk/by-partuuid/` reference parser currently accepts the
+/// same shapes, so a reference can never pass path validation while
+/// the domain type cannot represent it; the upstream evidence backing
+/// that choice is documented on [`validate_partuuid_reference`].
+///
 /// The MBR suffix is a partition number in two hex digits: blkid only
 /// emits two digits for partition numbers up to 255, and the domain
 /// models partition numbers as `u8`, so longer suffixes are rejected
@@ -663,6 +669,28 @@ fn validate_by_id_or_path_partition(name: &str) -> Result<(), PartitionPathError
     validate_partition_digits(&name[index + "-part".len()..])
 }
 
+/// Validates the name of a `/dev/disk/by-partuuid/` reference against
+/// the standard udev path contract.
+///
+/// systemd's persistent storage rules create
+/// `disk/by-partuuid/$env{ID_PART_ENTRY_UUID}` whenever the blkid
+/// builtin exported `ID_PART_ENTRY_UUID`; the rule carries no
+/// `ID_PART_ENTRY_SCHEME` gate, in contrast to the GPT-gated
+/// by-partlabel rule (systemd rules.d/60-persistent-storage.rules;
+/// identical from v246 through v262.2, the version NixOS unstable
+/// ships). libblkid exports `PART_ENTRY_UUID` for GPT partitions as
+/// the dashed GUID and for dos/MBR partitions as the pseudo UUID
+/// `<signature>-%02x` (`blkid_partition_gen_uuid`, reached for every
+/// primary and logical partition whose disk signature is non-zero),
+/// and systemd's blkid builtin copies the value verbatim into
+/// `ID_PART_ENTRY_UUID`. Both shapes are therefore standard symlink
+/// names and both are accepted here.
+///
+/// This is still a string-level contract and stays separate from
+/// [`validate_partuuid`]: domain validity does not imply that a
+/// particular system creates the link. Link creation also depends on
+/// the probed disk (a zero disk signature yields no MBR PARTUUID at
+/// all) and on the device matching the rules' kernel name patterns.
 fn validate_partuuid_reference(name: &str) -> Result<(), PartitionPathError> {
     validate_partuuid(name)
         .map(|_| ())
@@ -882,10 +910,17 @@ impl fmt::Display for FilesystemUuid {
     }
 }
 
+/// A validated PARTUUID identity string.
+///
+/// This is the domain model of the identity, not of a udev symlink:
+/// holding a [`PartitionUuid`] does not mean a particular system
+/// exposes `/dev/disk/by-partuuid/<value>` for it. That path contract
+/// is documented on [`validate_partuuid_reference`]. A [`PartitionUuid`]
+/// is also distinct from [`FilesystemUuid`], which identifies a
+/// filesystem, not a partition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct PartitionUuid {
-    /// Canonical form, as `/dev/disk/by-partuuid/` names the partition.
     canonical: String,
     format: PartitionUuidFormat,
 }
@@ -2103,8 +2138,9 @@ mod tests {
     #[test]
     fn partuuid_paths_and_domain_representations_agree() {
         // Every reference the path parser accepts must be representable
-        // as a PartitionUuid, and vice versa; the same validator backs
-        // both.
+        // as a PartitionUuid, and vice versa; the same shapes pass both
+        // validators, and the udev evidence for that policy is recorded
+        // on `validate_partuuid_reference`.
         let accepted = [
             "123e4567-e89b-12d3-a456-426614174000",
             "1234abcd-01",
@@ -2133,6 +2169,46 @@ mod tests {
                 "{reference}"
             );
             assert!(PartitionUuid::try_from(reference).is_err(), "{reference}");
+        }
+    }
+
+    #[test]
+    fn partuuid_paths_follow_the_standard_udev_contract() {
+        // systemd's 60-persistent-storage.rules create
+        // disk/by-partuuid/$env{ID_PART_ENTRY_UUID} without an
+        // ID_PART_ENTRY_SCHEME gate, and libblkid exports the property
+        // for GPT GUIDs and for MBR pseudo UUIDs alike, so both shapes
+        // are standard symlink names: each is accepted both as a
+        // /dev/disk/by-partuuid/ path and as a domain identity. The
+        // policy is recorded on `validate_partuuid_reference`.
+        let references = [
+            (
+                "123e4567-e89b-12d3-a456-426614174000",
+                PartitionUuidFormat::Gpt,
+            ),
+            (
+                "1234abcd-01",
+                PartitionUuidFormat::Mbr {
+                    signature: 0x1234abcd,
+                    partition: 1,
+                },
+            ),
+            (
+                "ffffffff-ff",
+                PartitionUuidFormat::Mbr {
+                    signature: 0xffffffff,
+                    partition: 255,
+                },
+            ),
+        ];
+        for (reference, format) in references {
+            let path = format!("/dev/disk/by-partuuid/{reference}");
+            let parsed = PartitionPath::try_from(path.as_str())
+                .unwrap_or_else(|error| panic!("{reference}: {error}"));
+            assert_eq!(parsed.as_ref(), path, "{reference}");
+            let identity = PartitionUuid::try_from(reference)
+                .unwrap_or_else(|error| panic!("{reference}: {error}"));
+            assert_eq!(identity.kind(), &format, "{reference}");
         }
     }
 
