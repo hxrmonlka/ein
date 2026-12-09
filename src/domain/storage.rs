@@ -45,7 +45,7 @@ pub enum UuidError {
     Separator,
     #[error("UUID contains invalid character {character:?} at position {position}")]
     Character { character: char, position: usize },
-    #[error("FAT volume ID must be eight hex digits, a hyphen, and four hex digits")]
+    #[error("FAT volume ID must be four hex digits, a hyphen, and four hex digits")]
     VolumeIdForm,
 }
 
