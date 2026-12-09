@@ -21,14 +21,16 @@ fn storage_plan() -> StoragePreparationPlan {
         None,
         None,
         Some(PlannedFilesystem::new(FilesystemKind::Vfat, Some("ESP"), None).unwrap()),
-    );
+    )
+    .unwrap();
     let root = PartitionPlan::new(
         PartitionNumber::try_from(2).unwrap(),
         None,
         None,
         None,
         Some(PlannedFilesystem::new(FilesystemKind::Ext4, Some("nixos"), None).unwrap()),
-    );
+    )
+    .unwrap();
     StoragePreparationPlan::new(
         DevicePath::try_from("/dev/nvme0n1").unwrap(),
         vec![esp, root],
@@ -145,15 +147,36 @@ fn fixture_plan_round_trips_without_loss() {
 
 #[test]
 fn supplied_stage_lists_are_rejected() {
-    let stages = r#","stages":["prepare-storage","install-nixos"]}"#;
-    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-fresh-install","approval":{"required":"storage-destruction"},"storage":{"device":"/dev/sda","partitions":[{"number":1,"size":null,"partuuid":null,"label":null,"filesystem":null}]}}"#;
-    let raw = raw.trim_end_matches('}').to_string() + stages;
+    let mut value = serde_json::json!({
+        "host": {"name": "tanuki"},
+        "target": "nixos-fresh-install",
+        "approval": {"required": "storage-destruction"},
+        "storage": {
+            "device": "/dev/sda",
+            "partitions": [{
+                "number": 1,
+                "size": null,
+                "partuuid": null,
+                "label": null,
+                "filesystem": null,
+            }],
+        },
+    });
+    let object = value.as_object_mut().unwrap();
+    object.insert(
+        "stages".to_owned(),
+        serde_json::json!(["prepare-storage", "install-nixos"]),
+    );
+    let raw = serde_json::to_string(&value).unwrap();
     let error = serde_json::from_str::<DeploymentPlan>(&raw).unwrap_err();
     assert!(error.to_string().contains("stages"), "{error}");
 
-    let stages = r#","stages":["install-nixos","prepare-storage"]}"#;
-    let raw = r#"{"host":{"name":"tanuki"},"target":"nixos-fresh-install","approval":{"required":"storage-destruction"},"storage":{"device":"/dev/sda","partitions":[{"number":1,"size":null,"partuuid":null,"label":null,"filesystem":null}]}}"#;
-    let raw = raw.trim_end_matches('}').to_string() + stages;
+    let object = value.as_object_mut().unwrap();
+    object.insert(
+        "stages".to_owned(),
+        serde_json::json!(["install-nixos", "prepare-storage"]),
+    );
+    let raw = serde_json::to_string(&value).unwrap();
     let error = serde_json::from_str::<DeploymentPlan>(&raw).unwrap_err();
     assert!(error.to_string().contains("stages"), "{error}");
 }

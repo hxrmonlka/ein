@@ -45,6 +45,51 @@ pub enum UuidError {
     Separator,
     #[error("UUID contains invalid character {character:?} at position {position}")]
     Character { character: char, position: usize },
+    #[error("FAT volume ID must be eight hex digits, a hyphen, and four hex digits")]
+    VolumeIdForm,
+}
+
+const FAT_VOLUME_ID_LENGTH: usize = 9;
+const FAT_VOLUME_ID_SEPARATOR: usize = 4;
+
+/// Validates a filesystem UUID string and builds its canonical form.
+///
+/// Filesystems report their identities in two disjoint string shapes:
+/// ext4 and btrfs carry the canonical lowercase dashed GUID, while FAT
+/// filesystems carry a 32-bit volume ID that libblkid renders as
+/// `"%02X%02X-%02X%02X"` (libblkid/src/superblocks/vfat.c), so the
+/// canonical volume-ID form is uppercase `XXXX-XXXX`. A string is
+/// interpreted as a volume ID exactly when it has the volume-ID shape;
+/// everything else goes through the GUID validation, which keeps
+/// lowercase canonicalization for GUIDs. Which form a filesystem kind
+/// supports is decided by [`PlannedFilesystem`], the only place that
+/// knows the kind.
+fn validate_filesystem_uuid(value: &str) -> Result<FilesystemUuid, UuidError> {
+    if value.chars().count() == FAT_VOLUME_ID_LENGTH
+        && value.chars().nth(FAT_VOLUME_ID_SEPARATOR) == Some('-')
+    {
+        return validate_fat_volume_id(value);
+    }
+    Ok(FilesystemUuid {
+        canonical: validate_uuid(value)?,
+        format: FilesystemUuidFormat::Guid,
+    })
+}
+
+fn validate_fat_volume_id(value: &str) -> Result<FilesystemUuid, UuidError> {
+    for (position, character) in value.chars().enumerate() {
+        let accepted = match position {
+            FAT_VOLUME_ID_SEPARATOR => character == '-',
+            _ => character.is_ascii_hexdigit(),
+        };
+        if !accepted {
+            return Err(UuidError::VolumeIdForm);
+        }
+    }
+    Ok(FilesystemUuid {
+        canonical: value.to_ascii_uppercase(),
+        format: FilesystemUuidFormat::FatVolumeId,
+    })
 }
 
 /// The string forms a Linux PARTUUID identity can take. A PARTUUID
@@ -186,6 +231,8 @@ pub enum FilesystemLabelError {
         kind: FilesystemKind,
         character: char,
     },
+    #[error("vfat label {0:?} matches the mkfs.fat no-label sentinel")]
+    VfatNoNameSentinel(String),
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -226,6 +273,8 @@ pub enum PartitionPathError {
     LeadingZero,
     #[error("{name} is not a recognized partition device form")]
     UnknownForm { name: String },
+    #[error("device path {0:?} is not a supported partition path layout")]
+    UnsupportedLayout(String),
     #[error("invalid PARTUUID reference {0:?}")]
     InvalidPartUuid(String),
     #[error("PARTLABEL references are limited to {MAX_PARTITION_LABEL_LENGTH} UTF-16 code units")]
@@ -238,6 +287,8 @@ pub enum PartitionPathError {
         "PARTLABEL reference {0:?} is not the canonical blkid_encode_string() rendering of a partition label"
     )]
     PartLabelNotCanonical(String),
+    #[error("PARTLABEL reference {0:?} ends in a space, which libblkid trims")]
+    PartLabelTrailingSpace(String),
     #[error("PARTLABEL reference {0:?} decodes to a label with a control character")]
     PartLabelControlCharacter(String),
 }
@@ -260,6 +311,31 @@ pub enum StoragePlanError {
     Empty,
     #[error("partition numbers must be strictly increasing: {previous} is not before {next}")]
     Unordered { previous: u8, next: u8 },
+    #[error("MBR PARTUUID disk signatures disagree: {first:08x} and {second:08x}")]
+    MbrSignatureMismatch { first: u32, second: u32 },
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PartitionPlanError {
+    #[error(
+        "MBR PARTUUID {partuuid} names partition {named}, but the plan declares partition {number}"
+    )]
+    MbrMismatch {
+        partuuid: String,
+        named: u8,
+        number: u8,
+    },
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PlannedFilesystemError {
+    #[error(transparent)]
+    Label(#[from] FilesystemLabelError),
+    #[error("{kind} filesystems do not support a {format} identity")]
+    UuidMismatch {
+        kind: FilesystemKind,
+        format: FilesystemUuidFormat,
+    },
 }
 
 /// Characters mkfs.fat refuses in a volume label
@@ -270,6 +346,12 @@ pub enum StoragePlanError {
 const VFAT_FORBIDDEN_LABEL_CHARACTERS: [char; 16] = [
     '"', '*', '+', ',', '.', '/', ':', ';', '<', '=', '>', '?', '[', '\\', ']', '|',
 ];
+
+const VFAT_NO_NAME_SENTINEL: &str = "NO NAME    ";
+
+fn is_vfat_no_name_sentinel(value: &str) -> bool {
+    format!("{:<11}", value) == VFAT_NO_NAME_SENTINEL
+}
 
 fn validate_filesystem_label(
     kind: FilesystemKind,
@@ -306,6 +388,9 @@ fn validate_filesystem_label(
                     kind,
                     character: ' ',
                 });
+            }
+            if is_vfat_no_name_sentinel(value) {
+                return Err(FilesystemLabelError::VfatNoNameSentinel(value.to_owned()));
             }
         }
         FilesystemKind::Ext4 | FilesystemKind::Btrfs => {
@@ -407,9 +492,12 @@ fn partlabel_encoder_copies_byte(byte: u8) -> bool {
 /// Port of `utf8_encoded_valid_unichar` (util-linux
 /// libblkid/src/encode.c). This is deliberately not
 /// `str::from_utf8`: upstream also rejects the noncharacters
-/// U+FDD0..U+FDEF and U+*FFFE/U+*FFFF, overlong forms, and surrogate
+/// U+FDD0..U+FDEF and the U+*FFFF group, overlong forms, and surrogate
 /// values, and the encoder escapes the bytes of rejected sequences
-/// individually instead of copying them through.
+/// individually instead of copying them through. The range check
+/// accepts U+*FFFE: `(unichar & 0xffff) == 0xffff` is the only
+/// noncharacter group besides U+FDD0..U+FDEF that upstream refuses
+/// (`utf8_unichar_valid_range`).
 fn blkid_utf8_sequence_len(bytes: &[u8]) -> Option<usize> {
     let lead = *bytes.first()?;
     let expected_len = match lead {
@@ -531,7 +619,12 @@ fn encode_partlabel_reference(label: &str) -> String {
 /// never rewritten or truncated: it must be valid UTF-8, must not
 /// contain control characters, and must fit the 36 UTF-16 code-unit
 /// limit of [`PartitionLabel`]. Characters such as spaces arrive
-/// escaped as `\xNN` and are legal once decoded.
+/// escaped as `\xNN` and are legal once decoded, except in final
+/// position: `blkid_partition_set_utf8name()` right-trims the partition
+/// name (util-linux libblkid/src/partitions/partitions.c), so udev
+/// never creates a link for a label that ends in a space and such
+/// references are rejected as
+/// [`PartitionPathError::PartLabelTrailingSpace`].
 fn validate_partlabel_reference(name: &str) -> Result<(), PartitionPathError> {
     let decoded = decode_partlabel_reference(name)?;
     let label = String::from_utf8(decoded)
@@ -543,6 +636,9 @@ fn validate_partlabel_reference(name: &str) -> Result<(), PartitionPathError> {
         return Err(PartitionPathError::PartLabelControlCharacter(
             name.to_owned(),
         ));
+    }
+    if label.ends_with(' ') {
+        return Err(PartitionPathError::PartLabelTrailingSpace(name.to_owned()));
     }
     if label.encode_utf16().count() > MAX_PARTITION_LABEL_LENGTH {
         return Err(PartitionPathError::PartLabelTooLong);
@@ -712,27 +808,55 @@ fn validate_by_id_or_path_partition(name: &str) -> Result<(), PartitionPathError
 /// [`validate_partuuid`]: domain validity does not imply that a
 /// particular system creates the link, because link creation also
 /// depends on the device matching the rules' kernel name patterns.
-fn validate_partuuid_reference(name: &str) -> Result<(), PartitionPathError> {
-    validate_partuuid(name)
-        .map(|_| ())
-        .map_err(|_| PartitionPathError::InvalidPartUuid(name.to_owned()))
+///
+/// The parsed reference is stored in its canonical form: the identity
+/// component is lowercased, because libblkid exports only lowercase
+/// GUIDs and `"%08x-%02x"` MBR forms, so those are the symlink names
+/// udev creates. Uppercase input stays accepted but never round-trips
+/// through [`PartitionPath`] verbatim.
+fn validate_partuuid_reference(name: &str) -> Result<PartitionUuid, PartitionPathError> {
+    validate_partuuid(name).map_err(|_| PartitionPathError::InvalidPartUuid(name.to_owned()))
 }
 
-fn validate_partition_path(value: &str) -> Result<(), PartitionPathError> {
+/// Validates a partition device reference and returns the canonical
+/// path form to store.
+///
+/// Exactly two layouts are supported. A direct path names the kernel
+/// device plus its partition number (`/dev/sda1`,
+/// `/dev/nvme0n1p1`). A `/dev/disk/` reference is a symlink layout of
+/// the standard udev rules and is accepted exactly one level deep:
+/// `by-partuuid` and `by-partlabel` carry the identity they name,
+/// `by-id` and `by-path` end in `-partN`, and `by-uuid`/`by-label`
+/// identify filesystems, never partitions, so they are rejected as
+/// [`PartitionPathError::MissingNumber`]. Basename fallback is
+/// deliberately gone: udev keeps one fixed layout per directory, so
+/// deeper or unrecognized nesting (`/dev/disk/by-label/extra/sda1`,
+/// `/dev/disk/sda1`, `/dev/foo/sda1`) names no symlink udev would
+/// create and fails as [`PartitionPathError::UnsupportedLayout`].
+fn validate_partition_path(value: &str) -> Result<String, PartitionPathError> {
     validate_device_path(value)?;
     let rest = &value["/dev/".len()..];
     let components: Vec<&str> = rest.split('/').collect();
-    let name = components[components.len() - 1];
-    if components.len() == 3 && components[0] == "disk" {
-        match components[1] {
-            "by-partuuid" => return validate_partuuid_reference(name),
-            "by-partlabel" => return validate_partlabel_reference(name),
-            "by-uuid" | "by-label" => return Err(PartitionPathError::MissingNumber),
-            "by-id" | "by-path" => return validate_by_id_or_path_partition(name),
-            _ => {}
+    match components.as_slice() {
+        [name] => {
+            validate_named_partition(name)?;
+            Ok(value.to_owned())
         }
+        ["disk", "by-partuuid", name] => {
+            let identity = validate_partuuid_reference(name)?;
+            Ok(format!("/dev/disk/by-partuuid/{}", identity.canonical))
+        }
+        ["disk", "by-partlabel", name] => {
+            validate_partlabel_reference(name)?;
+            Ok(value.to_owned())
+        }
+        ["disk", "by-uuid", _] | ["disk", "by-label", _] => Err(PartitionPathError::MissingNumber),
+        ["disk", "by-id" | "by-path", name] => {
+            validate_by_id_or_path_partition(name)?;
+            Ok(value.to_owned())
+        }
+        _ => Err(PartitionPathError::UnsupportedLayout(value.to_owned())),
     }
-    validate_named_partition(name)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -786,7 +910,7 @@ impl fmt::Display for DevicePath {
 pub struct PartitionPath(String);
 
 impl PartitionPath {
-    fn validate(value: &str) -> Result<(), PartitionPathError> {
+    fn canonical(value: &str) -> Result<String, PartitionPathError> {
         validate_partition_path(value)
     }
 }
@@ -795,8 +919,7 @@ impl TryFrom<&str> for PartitionPath {
     type Error = PartitionPathError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::validate(value)?;
-        Ok(Self(value.to_owned()))
+        Ok(Self(Self::canonical(value)?))
     }
 }
 
@@ -804,8 +927,7 @@ impl TryFrom<String> for PartitionPath {
     type Error = PartitionPathError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        Self::validate(&value)?;
-        Ok(Self(value))
+        Ok(Self(Self::canonical(&value)?))
     }
 }
 
@@ -887,13 +1009,48 @@ impl From<ByteSize> for u64 {
     }
 }
 
+/// The string forms a filesystem UUID can take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilesystemUuidFormat {
+    /// Dashed 36-character GUID, canonical lowercase: the identity
+    /// mkfs.ext4 and mkfs.btrfs set.
+    Guid,
+    /// 32-bit FAT volume ID in its canonical uppercase `XXXX-XXXX`
+    /// rendering, the identity mkfs.fat sets.
+    FatVolumeId,
+}
+
+impl fmt::Display for FilesystemUuidFormat {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Guid => "36-character UUID",
+            Self::FatVolumeId => "FAT volume ID",
+        })
+    }
+}
+
+/// A validated filesystem UUID.
+///
+/// The type records which supported string form the value takes; which
+/// form a filesystem kind accepts is enforced by [`PlannedFilesystem`],
+/// the only place that knows the kind. A [`FilesystemUuid`] is distinct
+/// from [`PartitionUuid`], which identifies a partition, not a
+/// filesystem.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
-pub struct FilesystemUuid(String);
+pub struct FilesystemUuid {
+    canonical: String,
+    format: FilesystemUuidFormat,
+}
 
 impl FilesystemUuid {
-    fn validate(value: &str) -> Result<String, UuidError> {
-        validate_uuid(value)
+    fn validate(value: &str) -> Result<Self, UuidError> {
+        validate_filesystem_uuid(value)
+    }
+
+    /// The validated format of this identity.
+    pub fn kind(&self) -> &FilesystemUuidFormat {
+        &self.format
     }
 }
 
@@ -901,7 +1058,7 @@ impl TryFrom<&str> for FilesystemUuid {
     type Error = UuidError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Ok(Self(Self::validate(value)?))
+        Self::validate(value)
     }
 }
 
@@ -909,25 +1066,25 @@ impl TryFrom<String> for FilesystemUuid {
     type Error = UuidError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        Ok(Self(Self::validate(&value)?))
+        Self::validate(&value)
     }
 }
 
 impl From<FilesystemUuid> for String {
     fn from(value: FilesystemUuid) -> Self {
-        value.0
+        value.canonical
     }
 }
 
 impl AsRef<str> for FilesystemUuid {
     fn as_ref(&self) -> &str {
-        &self.0
+        &self.canonical
     }
 }
 
 impl fmt::Display for FilesystemUuid {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.canonical)
     }
 }
 
@@ -1137,11 +1294,23 @@ impl PlannedFilesystem {
         kind: FilesystemKind,
         label: Option<&str>,
         uuid: Option<FilesystemUuid>,
-    ) -> Result<Self, FilesystemLabelError> {
+    ) -> Result<Self, PlannedFilesystemError> {
         let label = match label {
             Some(value) => Some(FilesystemLabel::new(kind, value)?),
             None => None,
         };
+        if let Some(uuid) = &uuid {
+            let supported = match kind {
+                FilesystemKind::Ext4 | FilesystemKind::Btrfs => FilesystemUuidFormat::Guid,
+                FilesystemKind::Vfat => FilesystemUuidFormat::FatVolumeId,
+            };
+            if *uuid.kind() != supported {
+                return Err(PlannedFilesystemError::UuidMismatch {
+                    kind,
+                    format: *uuid.kind(),
+                });
+            }
+        }
         Ok(Self { kind, label, uuid })
     }
 
@@ -1167,7 +1336,7 @@ struct PlannedFilesystemData {
 }
 
 impl TryFrom<PlannedFilesystemData> for PlannedFilesystem {
-    type Error = FilesystemLabelError;
+    type Error = PlannedFilesystemError;
 
     fn try_from(value: PlannedFilesystemData) -> Result<Self, Self::Error> {
         Self::new(value.kind, value.label.as_deref(), value.uuid)
@@ -1175,6 +1344,7 @@ impl TryFrom<PlannedFilesystemData> for PlannedFilesystem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "PartitionPlanData")]
 #[serde(deny_unknown_fields)]
 pub struct PartitionPlan {
     number: PartitionNumber,
@@ -1185,6 +1355,31 @@ pub struct PartitionPlan {
     filesystem: Option<PlannedFilesystem>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PartitionPlanData {
+    number: PartitionNumber,
+    size: Option<ByteSize>,
+    #[serde(rename = "partuuid")]
+    part_uuid: Option<PartitionUuid>,
+    label: Option<PartitionLabel>,
+    filesystem: Option<PlannedFilesystem>,
+}
+
+impl TryFrom<PartitionPlanData> for PartitionPlan {
+    type Error = PartitionPlanError;
+
+    fn try_from(value: PartitionPlanData) -> Result<Self, Self::Error> {
+        Self::new(
+            value.number,
+            value.size,
+            value.part_uuid,
+            value.label,
+            value.filesystem,
+        )
+    }
+}
+
 impl PartitionPlan {
     pub fn new(
         number: PartitionNumber,
@@ -1192,14 +1387,25 @@ impl PartitionPlan {
         part_uuid: Option<PartitionUuid>,
         label: Option<PartitionLabel>,
         filesystem: Option<PlannedFilesystem>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, PartitionPlanError> {
+        if let Some(part_uuid) = &part_uuid {
+            if let PartitionUuidFormat::Mbr { partition, .. } = part_uuid.kind() {
+                if *partition != number.get() {
+                    return Err(PartitionPlanError::MbrMismatch {
+                        partuuid: part_uuid.to_string(),
+                        named: *partition,
+                        number: number.get(),
+                    });
+                }
+            }
+        }
+        Ok(Self {
             number,
             size,
             part_uuid,
             label,
             filesystem,
-        }
+        })
     }
 
     pub const fn number(&self) -> PartitionNumber {
@@ -1243,6 +1449,24 @@ impl StoragePreparationPlan {
             let next = window[1].number.get();
             if previous >= next {
                 return Err(StoragePlanError::Unordered { previous, next });
+            }
+        }
+        let mut mbr_signature: Option<u32> = None;
+        for partition in &partitions {
+            if let Some(PartitionUuidFormat::Mbr { signature, .. }) =
+                partition.part_uuid().map(PartitionUuid::kind)
+            {
+                match mbr_signature {
+                    Some(existing) => {
+                        if existing != *signature {
+                            return Err(StoragePlanError::MbrSignatureMismatch {
+                                first: existing,
+                                second: *signature,
+                            });
+                        }
+                    }
+                    None => mbr_signature = Some(*signature),
+                }
             }
         }
         Ok(Self { device, partitions })
@@ -1539,6 +1763,61 @@ mod tests {
     }
 
     #[test]
+    fn unrecognized_nested_paths_are_rejected() {
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-label/extra/sda1"),
+            Err(PartitionPathError::UnsupportedLayout(
+                "/dev/disk/by-label/extra/sda1".to_owned()
+            ))
+        );
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-id/extra/sda1-part1"),
+            Err(PartitionPathError::UnsupportedLayout(
+                "/dev/disk/by-id/extra/sda1-part1".to_owned()
+            ))
+        );
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/sda1"),
+            Err(PartitionPathError::UnsupportedLayout(
+                "/dev/disk/sda1".to_owned()
+            ))
+        );
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-partuuid/1234abcd-01/extra"),
+            Err(PartitionPathError::UnsupportedLayout(
+                "/dev/disk/by-partuuid/1234abcd-01/extra".to_owned()
+            ))
+        );
+        assert_eq!(
+            PartitionPath::try_from("/dev/foo/sda1"),
+            Err(PartitionPathError::UnsupportedLayout(
+                "/dev/foo/sda1".to_owned()
+            ))
+        );
+
+        // Supported layouts keep working.
+        assert!(PartitionPath::try_from("/dev/sda1").is_ok());
+        assert!(
+            PartitionPath::try_from("/dev/disk/by-id/ata-WDC_WD40EFRX-68N32N0_WD-WCC7K3-part1")
+                .is_ok()
+        );
+        assert!(PartitionPath::try_from("/dev/disk/by-path/pci-0000:03:00.0-ata-1-part2").is_ok());
+        assert!(
+            PartitionPath::try_from("/dev/disk/by-partuuid/123e4567-e89b-12d3-a456-426614174000")
+                .is_ok()
+        );
+        assert!(PartitionPath::try_from("/dev/disk/by-partlabel/nixos-root").is_ok());
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-uuid/123e4567-e89b-12d3-a456-426614174000"),
+            Err(PartitionPathError::MissingNumber)
+        );
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-label/ESP"),
+            Err(PartitionPathError::MissingNumber)
+        );
+    }
+
+    #[test]
     fn rejects_overlong_partlabel_references() {
         let long = "a".repeat(MAX_PARTITION_LABEL_LENGTH + 1);
         assert_eq!(
@@ -1703,6 +1982,27 @@ mod tests {
     }
 
     #[test]
+    fn partlabel_references_reject_trailing_spaces() {
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-partlabel/root\\x20"),
+            Err(PartitionPathError::PartLabelTrailingSpace(
+                r"root\x20".to_owned()
+            ))
+        );
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-partlabel/root\\x20\\x20"),
+            Err(PartitionPathError::PartLabelTrailingSpace(
+                r"root\x20\x20".to_owned()
+            ))
+        );
+        assert!(
+            PartitionPath::try_from("/dev/disk/by-partlabel/nixos\\x20root").is_ok(),
+            "internal escaped spaces stay valid"
+        );
+        assert!(PartitionPath::try_from("/dev/disk/by-partlabel/root").is_ok());
+    }
+
+    #[test]
     fn partlabel_references_reject_escapes_of_verbatim_bytes() {
         // The encoder copies '-', '_' and 'A' verbatim, so escaping
         // them is non-canonical even though the escapes decode
@@ -1752,10 +2052,12 @@ mod tests {
     #[test]
     fn partlabel_references_follow_the_encoder_utf8_validation() {
         // The encoder's validator is stricter than UTF-8 validity: it
-        // also rejects the noncharacters U+FDD0..U+FDEF and
-        // U+*FFFE/U+*FFFF, escaping their bytes individually. A raw
+        // also rejects the noncharacters U+FDD0..U+FDEF and the
+        // U+*FFFF group, escaping their bytes individually. A raw
         // component containing such a character is therefore not
-        // canonical, while its escaped form is.
+        // canonical, while its escaped form is. U+*FFFE is not part of
+        // the rejection: the range check only refuses
+        // `(unichar & 0xffff) == 0xffff`.
         assert_eq!(
             PartitionPath::try_from("/dev/disk/by-partlabel/\u{FDD0}"),
             Err(PartitionPathError::PartLabelNotCanonical(
@@ -1770,6 +2072,16 @@ mod tests {
             ))
         );
         assert!(PartitionPath::try_from("/dev/disk/by-partlabel/\\xf0\\x9f\\xbf\\xbf").is_ok());
+
+        // U+FFFE stays a scalar value the encoder copies through: the
+        // raw component is canonical, its escaped form is not.
+        assert!(PartitionPath::try_from("/dev/disk/by-partlabel/\u{FFFE}").is_ok());
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-partlabel/\\xef\\xbf\\xbe"),
+            Err(PartitionPathError::PartLabelNotCanonical(
+                r"\xef\xbf\xbe".to_owned()
+            ))
+        );
     }
 
     #[test]
@@ -1842,12 +2154,6 @@ mod tests {
                 .unwrap()
                 .as_ref(),
             "root fs"
-        );
-        assert_eq!(
-            FilesystemLabel::new(FilesystemKind::Vfat, "NO NAME")
-                .unwrap()
-                .as_ref(),
-            "NO NAME"
         );
         assert_eq!(
             PartitionLabel::try_from("nixos-root").unwrap().as_ref(),
@@ -2019,9 +2325,49 @@ mod tests {
             Err(FilesystemLabelError::InvalidCharacter { .. })
         ));
 
-        // The contract cuts both ways: ASCII labels stay accepted.
+        // The contract cuts both ways: ASCII labels stay accepted, but
+        // the no-label sentinel is rejected even though it is ASCII.
         assert!(FilesystemLabel::new(FilesystemKind::Vfat, "ESP").is_ok());
-        assert!(FilesystemLabel::new(FilesystemKind::Vfat, "NO NAME").is_ok());
+        assert_eq!(
+            FilesystemLabel::new(FilesystemKind::Vfat, "NO NAME"),
+            Err(FilesystemLabelError::VfatNoNameSentinel(
+                "NO NAME".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn vfat_rejects_the_no_name_sentinel() {
+        assert_eq!(
+            FilesystemLabel::new(FilesystemKind::Vfat, "NO NAME"),
+            Err(FilesystemLabelError::VfatNoNameSentinel(
+                "NO NAME".to_owned()
+            ))
+        );
+        for variant in ["NO NAME ", "NO NAME  ", "NO NAME   ", "NO NAME    "] {
+            assert_eq!(
+                FilesystemLabel::new(FilesystemKind::Vfat, variant),
+                Err(FilesystemLabelError::VfatNoNameSentinel(variant.to_owned())),
+                "{variant}"
+            );
+        }
+        assert_eq!(
+            FilesystemLabel::new(FilesystemKind::Vfat, "NO NAME     "),
+            Err(FilesystemLabelError::TooLong {
+                kind: FilesystemKind::Vfat,
+                limit_bytes: 11,
+                actual_bytes: 12,
+            })
+        );
+        assert!(FilesystemLabel::new(FilesystemKind::Vfat, "NO-NAME").is_ok());
+        assert!(FilesystemLabel::new(FilesystemKind::Vfat, "no name").is_ok());
+        assert!(FilesystemLabel::new(FilesystemKind::Ext4, "NO NAME").is_ok());
+        let rejected = serde_json::json!({
+            "kind": "vfat",
+            "label": "NO NAME",
+            "uuid": null,
+        });
+        assert!(serde_json::from_value::<PlannedFilesystem>(rejected).is_err());
     }
 
     #[test]
@@ -2258,6 +2604,36 @@ mod tests {
     }
 
     #[test]
+    fn partuuid_paths_canonicalize_the_identity_component() {
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-partuuid/1234ABCD-01")
+                .unwrap()
+                .as_ref(),
+            "/dev/disk/by-partuuid/1234abcd-01"
+        );
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-partuuid/1234ABCD-1F")
+                .unwrap()
+                .as_ref(),
+            "/dev/disk/by-partuuid/1234abcd-1f"
+        );
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-partuuid/123E4567-E89B-12D3-A456-426614174000")
+                .unwrap()
+                .as_ref(),
+            "/dev/disk/by-partuuid/123e4567-e89b-12d3-a456-426614174000"
+        );
+        let lowercase = "/dev/disk/by-partuuid/1234abcd-01";
+        assert_eq!(
+            PartitionPath::try_from(lowercase).unwrap().as_ref(),
+            lowercase
+        );
+        let canonical: PartitionPath =
+            serde_json::from_value(serde_json::json!("/dev/disk/by-partuuid/1234ABCD-01")).unwrap();
+        assert_eq!(canonical.as_ref(), "/dev/disk/by-partuuid/1234abcd-01");
+    }
+
+    #[test]
     fn partition_plan_round_trips_mbr_partuuid() {
         let plan = PartitionPlan::new(
             PartitionNumber::try_from(1).unwrap(),
@@ -2265,7 +2641,8 @@ mod tests {
             Some(PartitionUuid::try_from("1234ABCD-01").unwrap()),
             None,
             None,
-        );
+        )
+        .unwrap();
         let restored: PartitionPlan =
             serde_json::from_value(serde_json::to_value(&plan).unwrap()).unwrap();
         assert_eq!(restored, plan);
@@ -2332,7 +2709,8 @@ mod tests {
                 )
                 .unwrap(),
             ),
-        );
+        )
+        .unwrap();
         let value = serde_json::to_value(&plan).unwrap();
         let restored: PartitionPlan = serde_json::from_value(value).unwrap();
         assert_eq!(restored, plan);
@@ -2388,6 +2766,102 @@ mod tests {
     }
 
     #[test]
+    fn filesystem_uuids_record_their_form() {
+        let guid = uuid("123e4567-e89b-12d3-a456-426614174000");
+        assert_eq!(guid.kind(), &FilesystemUuidFormat::Guid);
+        assert_eq!(
+            FilesystemUuid::try_from("123E4567-E89B-12D3-A456-426614174000")
+                .unwrap()
+                .as_ref(),
+            "123e4567-e89b-12d3-a456-426614174000"
+        );
+        let volume_id = FilesystemUuid::try_from("2E24-EC82").unwrap();
+        assert_eq!(volume_id.kind(), &FilesystemUuidFormat::FatVolumeId);
+        assert_eq!(volume_id.as_ref(), "2E24-EC82");
+        assert_eq!(
+            FilesystemUuid::try_from("2e24-ec82").unwrap().as_ref(),
+            "2E24-EC82"
+        );
+        assert_eq!(
+            FilesystemUuid::try_from("2E2G-EC82"),
+            Err(UuidError::VolumeIdForm)
+        );
+        assert_eq!(
+            FilesystemUuid::try_from("123e4567-e89b-12d3-a456-42661417400"),
+            Err(UuidError::Length)
+        );
+    }
+
+    #[test]
+    fn planned_filesystems_enforce_uuid_kind_compatibility() {
+        let volume_id = FilesystemUuid::try_from("2E24-EC82").unwrap();
+        let vfat =
+            PlannedFilesystem::new(FilesystemKind::Vfat, Some("ESP"), Some(volume_id)).unwrap();
+        assert_eq!(vfat.uuid().map(AsRef::as_ref), Some("2E24-EC82"));
+
+        let guid = FilesystemUuid::try_from("123e4567-e89b-12d3-a456-426614174000").unwrap();
+        assert_eq!(
+            PlannedFilesystem::new(FilesystemKind::Vfat, Some("ESP"), Some(guid.clone())),
+            Err(PlannedFilesystemError::UuidMismatch {
+                kind: FilesystemKind::Vfat,
+                format: FilesystemUuidFormat::Guid,
+            })
+        );
+        assert_eq!(
+            PlannedFilesystem::new(
+                FilesystemKind::Ext4,
+                Some("nixos"),
+                Some(FilesystemUuid::try_from("2E24-EC82").unwrap())
+            ),
+            Err(PlannedFilesystemError::UuidMismatch {
+                kind: FilesystemKind::Ext4,
+                format: FilesystemUuidFormat::FatVolumeId,
+            })
+        );
+        assert_eq!(
+            PlannedFilesystem::new(
+                FilesystemKind::Btrfs,
+                None,
+                Some(FilesystemUuid::try_from("2E24-EC82").unwrap())
+            ),
+            Err(PlannedFilesystemError::UuidMismatch {
+                kind: FilesystemKind::Btrfs,
+                format: FilesystemUuidFormat::FatVolumeId,
+            })
+        );
+        assert!(PlannedFilesystem::new(FilesystemKind::Btrfs, None, Some(guid)).is_ok());
+        assert!(PlannedFilesystem::new(FilesystemKind::Ext4, Some("nixos"), None).is_ok());
+        assert!(PlannedFilesystem::new(FilesystemKind::Vfat, Some("ESP"), None).is_ok());
+    }
+
+    #[test]
+    fn planned_filesystem_uuid_rules_apply_through_json() {
+        let vfat = PlannedFilesystem::new(
+            FilesystemKind::Vfat,
+            Some("ESP"),
+            Some(FilesystemUuid::try_from("2E24-EC82").unwrap()),
+        )
+        .unwrap();
+        let value = serde_json::to_value(&vfat).unwrap();
+        assert_eq!(value["uuid"], "2E24-EC82");
+        let restored: PlannedFilesystem = serde_json::from_value(value).unwrap();
+        assert_eq!(restored, vfat);
+
+        let vfat_with_guid = serde_json::json!({
+            "kind": "vfat",
+            "label": "ESP",
+            "uuid": "123e4567-e89b-12d3-a456-426614174000",
+        });
+        assert!(serde_json::from_value::<PlannedFilesystem>(vfat_with_guid).is_err());
+        let ext4_with_volume_id = serde_json::json!({
+            "kind": "ext4",
+            "label": "nixos",
+            "uuid": "2E24-EC82",
+        });
+        assert!(serde_json::from_value::<PlannedFilesystem>(ext4_with_volume_id).is_err());
+    }
+
+    #[test]
     fn filesystem_kinds_are_stable() {
         assert_eq!(FilesystemKind::Ext4.as_str(), "ext4");
         assert_eq!(FilesystemKind::Btrfs.as_str(), "btrfs");
@@ -2399,17 +2873,265 @@ mod tests {
         let filesystem = PlannedFilesystem::new(
             FilesystemKind::Vfat,
             Some("ESP"),
-            Some(uuid("c6d9e55b-2d3a-4a4e-9b1f-2f9d6b1f1a01")),
+            Some(FilesystemUuid::try_from("2E24-EC82").unwrap()),
         )
         .unwrap();
         assert_eq!(filesystem.kind(), FilesystemKind::Vfat);
         assert_eq!(filesystem.label().map(AsRef::as_ref), Some("ESP"));
-        assert!(filesystem.uuid().is_some());
+        assert_eq!(filesystem.uuid().map(AsRef::as_ref), Some("2E24-EC82"));
 
         let bare = PlannedFilesystem::new(FilesystemKind::Ext4, None, None).unwrap();
         assert_eq!(bare.kind(), FilesystemKind::Ext4);
         assert!(bare.label().is_none());
         assert!(bare.uuid().is_none());
+    }
+
+    #[test]
+    fn partition_plans_enforce_mbr_suffix_agreement() {
+        assert!(
+            PartitionPlan::new(
+                PartitionNumber::try_from(1).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("1234abcd-01").unwrap()),
+                None,
+                None,
+            )
+            .is_ok()
+        );
+        assert!(
+            PartitionPlan::new(
+                PartitionNumber::try_from(1).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("1234ABCD-01").unwrap()),
+                None,
+                None,
+            )
+            .is_ok(),
+            "canonical uppercase input lowers to the matching suffix"
+        );
+        assert_eq!(
+            PartitionPlan::new(
+                PartitionNumber::try_from(1).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("1234abcd-02").unwrap()),
+                None,
+                None,
+            ),
+            Err(PartitionPlanError::MbrMismatch {
+                partuuid: "1234abcd-02".to_owned(),
+                named: 2,
+                number: 1,
+            })
+        );
+        assert!(
+            PartitionPlan::new(
+                PartitionNumber::try_from(255).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("ffffffff-ff").unwrap()),
+                None,
+                None,
+            )
+            .is_ok()
+        );
+        assert!(
+            PartitionPlan::new(
+                PartitionNumber::try_from(3).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("123e4567-e89b-12d3-a456-426614174000").unwrap()),
+                None,
+                None,
+            )
+            .is_ok(),
+            "GPT identities carry no partition-number suffix"
+        );
+        assert!(
+            PartitionPlan::new(
+                PartitionNumber::try_from(1).unwrap(),
+                None,
+                None,
+                None,
+                None
+            )
+            .is_ok(),
+            "an omitted identity stays valid"
+        );
+    }
+
+    #[test]
+    fn partition_plan_json_enforces_mbr_suffix_agreement() {
+        let invalid: Result<PartitionPlan, _> = serde_json::from_value(serde_json::json!({
+            "number": 1,
+            "size": null,
+            "partuuid": "1234abcd-02",
+            "label": null,
+            "filesystem": null,
+        }));
+        assert!(invalid.is_err());
+        let valid: PartitionPlan = serde_json::from_value(serde_json::json!({
+            "number": 2,
+            "size": null,
+            "partuuid": "1234abcd-02",
+            "label": null,
+            "filesystem": null,
+        }))
+        .unwrap();
+        assert_eq!(valid.number().get(), 2);
+        assert_eq!(valid.part_uuid().unwrap().as_ref(), "1234abcd-02");
+    }
+
+    #[test]
+    fn storage_plans_enforce_one_mbr_disk_signature() {
+        let device = DevicePath::try_from("/dev/sda").unwrap();
+        let matching = vec![
+            PartitionPlan::new(
+                PartitionNumber::try_from(1).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("1234abcd-01").unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+            PartitionPlan::new(
+                PartitionNumber::try_from(2).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("1234abcd-02").unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+        ];
+        assert!(StoragePreparationPlan::new(device.clone(), matching).is_ok());
+
+        let conflicting = vec![
+            PartitionPlan::new(
+                PartitionNumber::try_from(1).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("1234abcd-01").unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+            PartitionPlan::new(
+                PartitionNumber::try_from(2).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("5678abcd-02").unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+        ];
+        assert_eq!(
+            StoragePreparationPlan::new(device.clone(), conflicting),
+            Err(StoragePlanError::MbrSignatureMismatch {
+                first: 0x1234abcd,
+                second: 0x5678abcd,
+            })
+        );
+
+        let omitted = vec![
+            PartitionPlan::new(
+                PartitionNumber::try_from(1).unwrap(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+            PartitionPlan::new(
+                PartitionNumber::try_from(2).unwrap(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+        ];
+        assert!(StoragePreparationPlan::new(device.clone(), omitted).is_ok());
+
+        let gpt = vec![
+            PartitionPlan::new(
+                PartitionNumber::try_from(1).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("123e4567-e89b-12d3-a456-426614174000").unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+            PartitionPlan::new(
+                PartitionNumber::try_from(2).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("c6d9e55b-2d3a-4a4e-9b1f-2f9d6b1f1a01").unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+        ];
+        assert!(StoragePreparationPlan::new(device.clone(), gpt).is_ok());
+
+        let mixed_with_omitted = vec![
+            PartitionPlan::new(
+                PartitionNumber::try_from(1).unwrap(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+            PartitionPlan::new(
+                PartitionNumber::try_from(2).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("1234abcd-02").unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+        ];
+        assert!(StoragePreparationPlan::new(device, mixed_with_omitted).is_ok());
+    }
+
+    #[test]
+    fn storage_plan_json_enforces_one_mbr_disk_signature() {
+        let invalid = serde_json::json!({
+            "device": "/dev/sda",
+            "partitions": [
+                {
+                    "number": 1,
+                    "size": null,
+                    "partuuid": "1234abcd-01",
+                    "label": null,
+                    "filesystem": null,
+                },
+                {
+                    "number": 2,
+                    "size": null,
+                    "partuuid": "5678abcd-02",
+                    "label": null,
+                    "filesystem": null,
+                }
+            ],
+        });
+        assert!(serde_json::from_value::<StoragePreparationPlan>(invalid).is_err());
+        let valid = serde_json::json!({
+            "device": "/dev/sda",
+            "partitions": [
+                {
+                    "number": 1,
+                    "size": null,
+                    "partuuid": "1234abcd-01",
+                    "label": null,
+                    "filesystem": null,
+                },
+                {
+                    "number": 2,
+                    "size": null,
+                    "partuuid": null,
+                    "label": null,
+                    "filesystem": null,
+                }
+            ],
+        });
+        let plan: StoragePreparationPlan = serde_json::from_value(valid).unwrap();
+        assert_eq!(plan.partitions().len(), 2);
     }
 
     #[test]
@@ -2431,14 +3153,16 @@ mod tests {
                 None,
                 None,
                 None,
-            ),
+            )
+            .unwrap(),
             PartitionPlan::new(
                 PartitionNumber::try_from(1).unwrap(),
                 None,
                 None,
                 None,
                 None,
-            ),
+            )
+            .unwrap(),
         ];
         assert_eq!(
             StoragePreparationPlan::new(device.clone(), partitions),
@@ -2455,14 +3179,16 @@ mod tests {
                 None,
                 None,
                 None,
-            ),
+            )
+            .unwrap(),
             PartitionPlan::new(
                 PartitionNumber::try_from(1).unwrap(),
                 None,
                 None,
                 None,
                 None,
-            ),
+            )
+            .unwrap(),
         ];
         assert_eq!(
             StoragePreparationPlan::new(device, partitions),
@@ -2482,14 +3208,16 @@ mod tests {
             None,
             None,
             Some(PlannedFilesystem::new(FilesystemKind::Vfat, Some("ESP"), None).unwrap()),
-        );
+        )
+        .unwrap();
         let root = PartitionPlan::new(
             PartitionNumber::try_from(2).unwrap(),
             None,
             None,
             None,
             Some(PlannedFilesystem::new(FilesystemKind::Ext4, Some("nixos"), None).unwrap()),
-        );
+        )
+        .unwrap();
         let plan = StoragePreparationPlan::new(device, vec![esp, root]).unwrap();
         assert_eq!(plan.device().as_ref(), "/dev/nvme0n1");
         assert_eq!(plan.partitions().len(), 2);

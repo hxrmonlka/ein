@@ -309,6 +309,7 @@ mod tests {
             None,
             Some(PlannedFilesystem::new(FilesystemKind::Vfat, Some("ESP"), None).unwrap()),
         )
+        .unwrap()
     }
 
     fn root_partition() -> PartitionPlan {
@@ -319,6 +320,7 @@ mod tests {
             None,
             Some(PlannedFilesystem::new(FilesystemKind::Ext4, Some("nixos"), None).unwrap()),
         )
+        .unwrap()
     }
 
     fn storage_plan() -> StoragePreparationPlan {

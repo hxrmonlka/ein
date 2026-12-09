@@ -32,7 +32,8 @@ pub fn init() -> Result<(), LogError> {
         .with(
             tracing_subscriber::fmt::layer()
                 .compact()
-                .with_ansi(std::io::stderr().is_terminal()),
+                .with_ansi(std::io::stderr().is_terminal())
+                .with_writer(std::io::stderr),
         )
         .try_init()?;
     Ok(())

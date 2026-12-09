@@ -26,9 +26,6 @@ impl HostName {
         if value.is_empty() {
             return Err(HostNameError::Empty);
         }
-        if value.len() > MAX_HOST_NAME_LENGTH {
-            return Err(HostNameError::TooLong);
-        }
         for (position, character) in value.chars().enumerate() {
             if !character.is_ascii_alphanumeric() && character != '-' {
                 return Err(HostNameError::InvalidCharacter {
@@ -36,6 +33,9 @@ impl HostName {
                     position,
                 });
             }
+        }
+        if value.len() > MAX_HOST_NAME_LENGTH {
+            return Err(HostNameError::TooLong);
         }
         if value.starts_with('-') || value.ends_with('-') {
             return Err(HostNameError::HyphenBoundary);
@@ -124,6 +124,26 @@ mod tests {
             HostName::try_from(value.as_str()),
             Err(HostNameError::TooLong)
         );
+    }
+
+    #[test]
+    fn invalid_characters_are_reported_before_length() {
+        let value = "é".repeat(32);
+        assert_eq!(value.len(), 64);
+        assert_eq!(
+            HostName::try_from(value.as_str()),
+            Err(HostNameError::InvalidCharacter {
+                character: 'é',
+                position: 0
+            })
+        );
+        let overlong_ascii = "a".repeat(MAX_HOST_NAME_LENGTH + 1);
+        assert_eq!(
+            HostName::try_from(overlong_ascii.as_str()),
+            Err(HostNameError::TooLong)
+        );
+        let boundary = "a".repeat(MAX_HOST_NAME_LENGTH);
+        assert!(HostName::try_from(boundary.as_str()).is_ok());
     }
 
     #[test]
