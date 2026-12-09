@@ -56,7 +56,8 @@ pub enum UuidError {
 /// four-byte disk signature formatted as eight lowercase hex digits
 /// followed by the partition number formatted as two lowercase hex
 /// digits (`blkid_partition_gen_uuid` uses `"%08x-%02x"`, and runs
-/// only when the probed disk signature is non-zero). The two shapes
+/// only when the probed disk signature is non-zero), so an MBR
+/// identity always carries a non-zero disk signature. The two shapes
 /// are disjoint, so a validated value records its format without
 /// claiming anything about the partition table of any disk; the
 /// variant describes the identity string only.
@@ -80,6 +81,8 @@ pub enum PartitionUuidError {
     MbrCharacter { character: char, position: usize },
     #[error("MBR PARTUUID partition numbers start at 1")]
     MbrZero,
+    #[error("MBR PARTUUID requires a non-zero disk signature")]
+    MbrSignatureZero,
 }
 
 /// Validates a PARTUUID string and builds its canonical form.
@@ -87,15 +90,26 @@ pub enum PartitionUuidError {
 /// This is the domain-identity validator: it decides which identity
 /// strings [`PartitionUuid`] can represent, independently of whether a
 /// standard udev rule exposes a symlink for the identity. The
-/// `/dev/disk/by-partuuid/` reference parser currently accepts the
-/// same shapes, so a reference can never pass path validation while
-/// the domain type cannot represent it; the upstream evidence backing
-/// that choice is documented on [`validate_partuuid_reference`].
+/// `/dev/disk/by-partuuid/` reference parser validates through this
+/// function and therefore accepts exactly the same shapes, so a
+/// reference can never pass path validation while the domain type
+/// cannot represent it; the udev side of the evidence is documented on
+/// [`validate_partuuid_reference`].
 ///
 /// The MBR suffix is a partition number in two hex digits: blkid only
 /// emits two digits for partition numbers up to 255, and the domain
 /// models partition numbers as `u8`, so longer suffixes are rejected
 /// instead of being accepted unrepresentably.
+///
+/// An MBR identity also requires a non-zero disk signature: the dos
+/// prober reads the four-byte signature with `mbr_get_id()` and only
+/// calls `blkid_parttable_set_id()` when it is non-zero
+/// (libblkid/src/partitions/dos.c, identical from v2.40 through
+/// master), and `blkid_partition_gen_uuid()` returns an error for a
+/// table without an ID, so a zero-signature disk exports no
+/// `PART_ENTRY_UUID` and udev never creates a matching symlink. A
+/// string like `00000000-01` is therefore not an identity the
+/// supported libblkid/systemd pipeline can emit and is rejected here.
 fn validate_partuuid(value: &str) -> Result<PartitionUuid, PartitionUuidError> {
     let char_count = value.chars().count();
     if char_count == 36 {
@@ -141,6 +155,9 @@ fn validate_mbr_partuuid(value: &str) -> Result<PartitionUuid, PartitionUuidErro
         }
     }
     let signature = u32::from_str_radix(&signature, 16).expect("eight hex digits fit u32");
+    if signature == 0 {
+        return Err(PartitionUuidError::MbrSignatureZero);
+    }
     let partition = u8::from_str_radix(&suffix, 16).expect("two hex digits fit u8");
     if partition == 0 {
         return Err(PartitionUuidError::MbrZero);
@@ -684,13 +701,17 @@ fn validate_by_id_or_path_partition(name: &str) -> Result<(), PartitionPathError
 /// primary and logical partition whose disk signature is non-zero),
 /// and systemd's blkid builtin copies the value verbatim into
 /// `ID_PART_ENTRY_UUID`. Both shapes are therefore standard symlink
-/// names and both are accepted here.
+/// names and both are accepted here; conversely, a zero disk signature
+/// yields no `PART_ENTRY_UUID` at all (`dos.c` only sets the table ID
+/// for a non-zero signature and `blkid_partition_gen_uuid()` fails
+/// without one), so udev never creates
+/// `disk/by-partuuid/00000000-...` and such names are rejected through
+/// the shared [`validate_partuuid`] contract.
 ///
 /// This is still a string-level contract and stays separate from
 /// [`validate_partuuid`]: domain validity does not imply that a
-/// particular system creates the link. Link creation also depends on
-/// the probed disk (a zero disk signature yields no MBR PARTUUID at
-/// all) and on the device matching the rules' kernel name patterns.
+/// particular system creates the link, because link creation also
+/// depends on the device matching the rules' kernel name patterns.
 fn validate_partuuid_reference(name: &str) -> Result<(), PartitionPathError> {
     validate_partuuid(name)
         .map(|_| ())
@@ -2093,6 +2114,25 @@ mod tests {
     }
 
     #[test]
+    fn partuuids_reject_zero_mbr_disk_signatures() {
+        // libblkid's dos prober only sets the partition-table ID for a
+        // non-zero disk signature, and blkid_partition_gen_uuid()
+        // refuses a table without an ID, so a zero-signature disk
+        // exports no PART_ENTRY_UUID and udev never creates a matching
+        // disk/by-partuuid/ symlink. "00000000-01" and "00000000-ff"
+        // are strings the supported libblkid/systemd pipeline never
+        // emits, hence not domain identities.
+        assert_eq!(
+            PartitionUuid::try_from("00000000-01"),
+            Err(PartitionUuidError::MbrSignatureZero)
+        );
+        assert_eq!(
+            PartitionUuid::try_from("00000000-ff"),
+            Err(PartitionUuidError::MbrSignatureZero)
+        );
+    }
+
+    #[test]
     fn partuuids_reject_malformed_mbr_references() {
         // Partition numbers start at 1.
         assert_eq!(
@@ -2156,6 +2196,8 @@ mod tests {
         }
         let rejected = [
             "not-a-uuid",
+            "00000000-01",
+            "00000000-ff",
             "1234abcd-00",
             "1234abcd-0g",
             "1234abcd-012",
@@ -2179,8 +2221,11 @@ mod tests {
         // ID_PART_ENTRY_SCHEME gate, and libblkid exports the property
         // for GPT GUIDs and for MBR pseudo UUIDs alike, so both shapes
         // are standard symlink names: each is accepted both as a
-        // /dev/disk/by-partuuid/ path and as a domain identity. The
-        // policy is recorded on `validate_partuuid_reference`.
+        // /dev/disk/by-partuuid/ path and as a domain identity. A
+        // zero-signature MBR name is not one of them: blkid never
+        // exports the property for it, so the shared validator rejects
+        // it for both (see partuuid_paths_and_domain_representations_agree).
+        // The policy is recorded on `validate_partuuid_reference`.
         let references = [
             (
                 "123e4567-e89b-12d3-a456-426614174000",
