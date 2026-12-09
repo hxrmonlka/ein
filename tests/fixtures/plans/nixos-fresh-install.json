@@ -2,6 +2,7 @@
   "host": {
     "name": "ekpyrosis"
   },
+  "environment": "nixos-installer-live",
   "target": "nixos-fresh-install",
   "approval": {
     "required": "storage-destruction"

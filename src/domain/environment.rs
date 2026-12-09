@@ -1,8 +1,11 @@
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 use super::target::DeploymentTarget;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum EnvironmentKind {
     NixosInstallerLive,
     NixosInstalledSystem,
@@ -100,5 +103,28 @@ mod tests {
                 assert_eq!(supported, expected, "{environment} against {target}");
             }
         }
+    }
+
+    #[test]
+    fn environments_round_trip_through_json() {
+        for environment in [
+            EnvironmentKind::NixosInstallerLive,
+            EnvironmentKind::NixosInstalledSystem,
+            EnvironmentKind::NonNixosHomeManagerCapable,
+            EnvironmentKind::Unsupported,
+            EnvironmentKind::Unknown,
+        ] {
+            let json = serde_json::to_string(&environment).unwrap();
+            assert_eq!(json, format!("\"{}\"", environment.as_str()));
+            let parsed: EnvironmentKind = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, environment, "{json}");
+        }
+    }
+
+    #[test]
+    fn unknown_environment_strings_are_rejected() {
+        assert!(serde_json::from_str::<EnvironmentKind>("\"arch-linux\"").is_err());
+        assert!(serde_json::from_str::<EnvironmentKind>("\"\"").is_err());
+        assert!(serde_json::from_str::<EnvironmentKind>("\"nixos-installer\"").is_err());
     }
 }

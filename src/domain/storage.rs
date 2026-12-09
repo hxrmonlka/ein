@@ -294,6 +294,18 @@ pub enum PartitionPathError {
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
+pub enum WholeDiskPathError {
+    #[error(transparent)]
+    Device(#[from] DevicePathError),
+    #[error("{name} is not a recognized whole-disk device form")]
+    UnknownForm { name: String },
+    #[error("whole-disk reference {name} names a partition, not a whole disk")]
+    PartitionReference { name: String },
+    #[error("device path {0:?} is not a supported whole-disk path layout")]
+    UnsupportedLayout(String),
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
 pub enum PartitionNumberError {
     #[error("partition numbers start at 1")]
     Zero,
@@ -859,6 +871,36 @@ fn validate_partition_path(value: &str) -> Result<String, PartitionPathError> {
     }
 }
 
+fn validate_by_id_or_path_whole_disk(name: &str) -> Result<(), WholeDiskPathError> {
+    if let Some(index) = name.rfind("-part") {
+        let digits = &name[index + "-part".len()..];
+        if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(WholeDiskPathError::PartitionReference {
+                name: name.to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_whole_disk_path(value: &str) -> Result<(), WholeDiskPathError> {
+    validate_device_path(value)?;
+    let rest = &value["/dev/".len()..];
+    let components: Vec<&str> = rest.split('/').collect();
+    match components.as_slice() {
+        [name] => {
+            if is_whole_device_form(name) {
+                return Ok(());
+            }
+            Err(WholeDiskPathError::UnknownForm {
+                name: (*name).to_owned(),
+            })
+        }
+        ["disk", "by-id" | "by-path", name] => validate_by_id_or_path_whole_disk(name),
+        _ => Err(WholeDiskPathError::UnsupportedLayout(value.to_owned())),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct DevicePath(String);
@@ -944,6 +986,52 @@ impl AsRef<str> for PartitionPath {
 }
 
 impl fmt::Display for PartitionPath {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct WholeDiskPath(String);
+
+impl WholeDiskPath {
+    fn validate(value: &str) -> Result<(), WholeDiskPathError> {
+        validate_whole_disk_path(value)
+    }
+}
+
+impl TryFrom<&str> for WholeDiskPath {
+    type Error = WholeDiskPathError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::validate(value)?;
+        Ok(Self(value.to_owned()))
+    }
+}
+
+impl TryFrom<String> for WholeDiskPath {
+    type Error = WholeDiskPathError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::validate(&value)?;
+        Ok(Self(value))
+    }
+}
+
+impl From<WholeDiskPath> for String {
+    fn from(value: WholeDiskPath) -> Self {
+        value.0
+    }
+}
+
+impl AsRef<str> for WholeDiskPath {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for WholeDiskPath {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
     }
@@ -1432,13 +1520,13 @@ impl PartitionPlan {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "StoragePreparationPlanData")]
 pub struct StoragePreparationPlan {
-    device: DevicePath,
+    device: WholeDiskPath,
     partitions: Vec<PartitionPlan>,
 }
 
 impl StoragePreparationPlan {
     pub fn new(
-        device: DevicePath,
+        device: WholeDiskPath,
         partitions: Vec<PartitionPlan>,
     ) -> Result<Self, StoragePlanError> {
         if partitions.is_empty() {
@@ -1472,7 +1560,7 @@ impl StoragePreparationPlan {
         Ok(Self { device, partitions })
     }
 
-    pub const fn device(&self) -> &DevicePath {
+    pub const fn device(&self) -> &WholeDiskPath {
         &self.device
     }
 
@@ -1484,7 +1572,7 @@ impl StoragePreparationPlan {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoragePreparationPlanData {
-    device: DevicePath,
+    device: WholeDiskPath,
     partitions: Vec<PartitionPlan>,
 }
 
@@ -2981,7 +3069,7 @@ mod tests {
 
     #[test]
     fn storage_plans_enforce_one_mbr_disk_signature() {
-        let device = DevicePath::try_from("/dev/sda").unwrap();
+        let device = WholeDiskPath::try_from("/dev/sda").unwrap();
         let matching = vec![
             PartitionPlan::new(
                 PartitionNumber::try_from(1).unwrap(),
@@ -3136,7 +3224,7 @@ mod tests {
 
     #[test]
     fn rejects_empty_storage_plan() {
-        let device = DevicePath::try_from("/dev/sda").unwrap();
+        let device = WholeDiskPath::try_from("/dev/sda").unwrap();
         assert_eq!(
             StoragePreparationPlan::new(device, Vec::new()),
             Err(StoragePlanError::Empty)
@@ -3145,7 +3233,7 @@ mod tests {
 
     #[test]
     fn rejects_unordered_and_duplicate_partitions() {
-        let device = DevicePath::try_from("/dev/sda").unwrap();
+        let device = WholeDiskPath::try_from("/dev/sda").unwrap();
         let partitions = vec![
             PartitionPlan::new(
                 PartitionNumber::try_from(2).unwrap(),
@@ -3201,7 +3289,7 @@ mod tests {
 
     #[test]
     fn accepts_ordered_partitions() {
-        let device = DevicePath::try_from("/dev/nvme0n1").unwrap();
+        let device = WholeDiskPath::try_from("/dev/nvme0n1").unwrap();
         let esp = PartitionPlan::new(
             PartitionNumber::try_from(1).unwrap(),
             Some(ByteSize::try_from(1_073_741_824).unwrap()),
@@ -3223,5 +3311,321 @@ mod tests {
         assert_eq!(plan.partitions().len(), 2);
         assert_eq!(plan.partitions()[0].number().get(), 1);
         assert_eq!(plan.partitions()[1].number().get(), 2);
+    }
+
+    #[test]
+    fn accepts_whole_disk_paths() {
+        let accepted = [
+            "/dev/sda",
+            "/dev/sdb",
+            "/dev/sdaa",
+            "/dev/vda",
+            "/dev/vdbz",
+            "/dev/hda",
+            "/dev/nvme0n1",
+            "/dev/nvme1n1",
+            "/dev/nvme12n34",
+            "/dev/mmcblk0",
+            "/dev/mmcblk10",
+            "/dev/loop0",
+            "/dev/loop3",
+            "/dev/md0",
+            "/dev/md127",
+            "/dev/disk/by-id/ata-WDC_WD40EFRX-68N32N0_WD-WCC7K3",
+            "/dev/disk/by-id/wwn-0x50014ee2b0b5c94a",
+            "/dev/disk/by-id/nvme-KXG50ZNV256G_T7VA779GA2TX",
+            "/dev/disk/by-id/usb-SanDisk_Cruzer_4C531001540115105192-0:0",
+            "/dev/disk/by-path/pci-0000:03:00.0-ata-1",
+            "/dev/disk/by-path/pci-0000:03:00.0-ata-1.0",
+        ];
+        for path in accepted {
+            let parsed =
+                WholeDiskPath::try_from(path).unwrap_or_else(|error| panic!("{path}: {error}"));
+            assert_eq!(parsed.as_ref(), path);
+        }
+    }
+
+    #[test]
+    fn rejects_partition_paths_as_whole_disk_targets() {
+        let rejected: [(&str, WholeDiskPathError); 9] = [
+            (
+                "/dev/sda1",
+                WholeDiskPathError::UnknownForm {
+                    name: "sda1".to_owned(),
+                },
+            ),
+            (
+                "/dev/sda0",
+                WholeDiskPathError::UnknownForm {
+                    name: "sda0".to_owned(),
+                },
+            ),
+            (
+                "/dev/sdaa12",
+                WholeDiskPathError::UnknownForm {
+                    name: "sdaa12".to_owned(),
+                },
+            ),
+            (
+                "/dev/vda2",
+                WholeDiskPathError::UnknownForm {
+                    name: "vda2".to_owned(),
+                },
+            ),
+            (
+                "/dev/nvme0n1p1",
+                WholeDiskPathError::UnknownForm {
+                    name: "nvme0n1p1".to_owned(),
+                },
+            ),
+            (
+                "/dev/mmcblk0p2",
+                WholeDiskPathError::UnknownForm {
+                    name: "mmcblk0p2".to_owned(),
+                },
+            ),
+            (
+                "/dev/loop0p1",
+                WholeDiskPathError::UnknownForm {
+                    name: "loop0p1".to_owned(),
+                },
+            ),
+            (
+                "/dev/md127p3",
+                WholeDiskPathError::UnknownForm {
+                    name: "md127p3".to_owned(),
+                },
+            ),
+            (
+                "/dev/sdap1",
+                WholeDiskPathError::UnknownForm {
+                    name: "sdap1".to_owned(),
+                },
+            ),
+        ];
+        for (path, expected) in rejected {
+            assert_eq!(WholeDiskPath::try_from(path), Err(expected), "{path}");
+        }
+    }
+
+    #[test]
+    fn rejects_partition_udev_references_as_whole_disk_targets() {
+        let rejected = [
+            "/dev/disk/by-id/ata-WDC_WD40EFRX-68N32N0_WD-WCC7K3-part1",
+            "/dev/disk/by-id/ata-WDC_WD40EFRX-part12",
+            "/dev/disk/by-id/ata-WDC_WD40EFRX-part01",
+            "/dev/disk/by-id/ata-WDC_WD40EFRX-part1",
+            "/dev/disk/by-path/pci-0000:03:00.0-ata-1-part2",
+            "/dev/disk/by-id/wwn-0x50014ee2b0b5c94a-part1",
+        ];
+        for path in rejected {
+            let name = path.rsplit('/').next().unwrap().to_owned();
+            assert_eq!(
+                WholeDiskPath::try_from(path),
+                Err(WholeDiskPathError::PartitionReference { name }),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_arbitrary_device_nodes_as_whole_disk_targets() {
+        let rejected: [(&str, WholeDiskPathError); 8] = [
+            (
+                "/dev/null",
+                WholeDiskPathError::UnknownForm {
+                    name: "null".to_owned(),
+                },
+            ),
+            (
+                "/dev/random",
+                WholeDiskPathError::UnknownForm {
+                    name: "random".to_owned(),
+                },
+            ),
+            (
+                "/dev/zram0",
+                WholeDiskPathError::UnknownForm {
+                    name: "zram0".to_owned(),
+                },
+            ),
+            (
+                "/dev/nvme0",
+                WholeDiskPathError::UnknownForm {
+                    name: "nvme0".to_owned(),
+                },
+            ),
+            (
+                "/dev/mmcblk0boot0",
+                WholeDiskPathError::UnknownForm {
+                    name: "mmcblk0boot0".to_owned(),
+                },
+            ),
+            (
+                "/dev/sr0",
+                WholeDiskPathError::UnknownForm {
+                    name: "sr0".to_owned(),
+                },
+            ),
+            (
+                "/dev/ttyS0",
+                WholeDiskPathError::UnknownForm {
+                    name: "ttyS0".to_owned(),
+                },
+            ),
+            (
+                "/dev/foo",
+                WholeDiskPathError::UnknownForm {
+                    name: "foo".to_owned(),
+                },
+            ),
+        ];
+        for (path, expected) in rejected {
+            assert_eq!(WholeDiskPath::try_from(path), Err(expected), "{path}");
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_whole_disk_paths() {
+        let rejected: [(&str, WholeDiskPathError); 11] = [
+            (
+                "sda",
+                WholeDiskPathError::Device(DevicePathError::NotUnderDev),
+            ),
+            (
+                "/dev",
+                WholeDiskPathError::Device(DevicePathError::NotUnderDev),
+            ),
+            (
+                "/devx/sda",
+                WholeDiskPathError::Device(DevicePathError::NotUnderDev),
+            ),
+            (
+                "/dev/",
+                WholeDiskPathError::Device(DevicePathError::EmptyName),
+            ),
+            (
+                "/dev/../sda",
+                WholeDiskPathError::Device(DevicePathError::ForbiddenComponent {
+                    component: "..".to_owned(),
+                }),
+            ),
+            (
+                "/dev/disk/by-id/../../sda",
+                WholeDiskPathError::Device(DevicePathError::ForbiddenComponent {
+                    component: "..".to_owned(),
+                }),
+            ),
+            (
+                "/dev/./sda",
+                WholeDiskPathError::Device(DevicePathError::ForbiddenComponent {
+                    component: ".".to_owned(),
+                }),
+            ),
+            (
+                "/dev//sda",
+                WholeDiskPathError::Device(DevicePathError::EmptyComponent),
+            ),
+            (
+                "/dev/sda/",
+                WholeDiskPathError::Device(DevicePathError::EmptyComponent),
+            ),
+            (
+                "/dev/disk/sda",
+                WholeDiskPathError::UnsupportedLayout("/dev/disk/sda".to_owned()),
+            ),
+            (
+                "/dev/disk/by-id/extra/ata-WDC_WD40EFRX",
+                WholeDiskPathError::UnsupportedLayout(
+                    "/dev/disk/by-id/extra/ata-WDC_WD40EFRX".to_owned(),
+                ),
+            ),
+        ];
+        for (path, expected) in rejected {
+            assert_eq!(WholeDiskPath::try_from(path), Err(expected), "{path}");
+        }
+        assert!(matches!(
+            WholeDiskPath::try_from("/dev/sd a"),
+            Err(WholeDiskPathError::Device(
+                DevicePathError::InvalidCharacter { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn rejects_partition_identity_references_as_whole_disk_targets() {
+        let rejected = [
+            "/dev/disk/by-partuuid/123e4567-e89b-12d3-a456-426614174000",
+            "/dev/disk/by-partuuid/1234abcd-01",
+            "/dev/disk/by-partlabel/nixos-root",
+            "/dev/disk/by-uuid/123e4567-e89b-12d3-a456-426614174000",
+            "/dev/disk/by-label/ESP",
+            "/dev/mapper/vg-root",
+        ];
+        for path in rejected {
+            assert_eq!(
+                WholeDiskPath::try_from(path),
+                Err(WholeDiskPathError::UnsupportedLayout(path.to_owned())),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn whole_disk_paths_round_trip_through_json() {
+        for path in [
+            "/dev/sda",
+            "/dev/nvme0n1",
+            "/dev/disk/by-id/ata-WDC_WD40EFRX",
+        ] {
+            let original = WholeDiskPath::try_from(path).unwrap();
+            let json = serde_json::to_string(&original).unwrap();
+            assert_eq!(json, format!("\"{path}\""));
+            let parsed: WholeDiskPath = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, original, "{path}");
+        }
+        for invalid in [
+            "/dev/sda1",
+            "/dev/null",
+            "/dev/disk/by-id/ata-X-part1",
+            "/dev/../sda",
+        ] {
+            assert!(
+                serde_json::from_value::<WholeDiskPath>(serde_json::json!(invalid)).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn storage_plan_devices_are_validated_as_whole_disks_in_json() {
+        for device in ["/dev/sda1", "/dev/null", "/dev/disk/by-id/ata-X-part1"] {
+            let invalid = serde_json::json!({
+                "device": device,
+                "partitions": [{
+                    "number": 1,
+                    "size": null,
+                    "partuuid": null,
+                    "label": null,
+                    "filesystem": null,
+                }],
+            });
+            assert!(
+                serde_json::from_value::<StoragePreparationPlan>(invalid).is_err(),
+                "{device}"
+            );
+        }
+        let valid = serde_json::json!({
+            "device": "/dev/sda",
+            "partitions": [{
+                "number": 1,
+                "size": null,
+                "partuuid": null,
+                "label": null,
+                "filesystem": null,
+            }],
+        });
+        let plan: StoragePreparationPlan = serde_json::from_value(valid).unwrap();
+        assert_eq!(plan.device().as_ref(), "/dev/sda");
     }
 }
