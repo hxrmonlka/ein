@@ -10,6 +10,18 @@ use thiserror::Error;
 /// one.
 pub const MAX_PARTITION_LABEL_LENGTH: usize = 36;
 
+/// The PARTLABEL path component is the `blkid_encode_string()`
+/// rendering of the label's UTF-8 form, and systemd's blkid builtin
+/// renders `ID_PART_ENTRY_NAME` into a fixed `char s[256]` buffer
+/// (systemd v262.2 src/udev/udev-builtin-blkid.c). The encoder fails
+/// the whole rendering unless every written unit leaves at least four
+/// bytes of room (`j + 3 >= len` after each unit, util-linux
+/// libblkid/src/encode.c), so a successful rendering stops at or
+/// before offset `len - 4`: at most 252 bytes. A longer component can
+/// never be a rendering udev asked the encoder for, whatever it would
+/// decode to.
+pub const MAX_PARTLABEL_COMPONENT_LENGTH: usize = 252;
+
 fn validate_uuid(value: &str) -> Result<String, UuidError> {
     if value.chars().count() != 36 {
         return Err(UuidError::Length);
@@ -279,6 +291,10 @@ pub enum PartitionPathError {
     InvalidPartUuid(String),
     #[error("PARTLABEL references are limited to {MAX_PARTITION_LABEL_LENGTH} UTF-16 code units")]
     PartLabelTooLong,
+    #[error(
+        "PARTLABEL references are limited to {MAX_PARTLABEL_COMPONENT_LENGTH} bytes as encoded path components"
+    )]
+    PartLabelComponentTooLong,
     #[error("PARTLABEL reference {0:?} contains a malformed \\x escape")]
     PartLabelMalformedEscape(String),
     #[error("PARTLABEL reference {0:?} does not decode to a valid UTF-8 partition label")]
@@ -325,6 +341,10 @@ pub enum StoragePlanError {
     Unordered { previous: u8, next: u8 },
     #[error("MBR PARTUUID disk signatures disagree: {first:08x} and {second:08x}")]
     MbrSignatureMismatch { first: u32, second: u32 },
+    #[error("GPT and MBR PARTUUIDs cannot coexist in one storage preparation plan")]
+    MixedIdentityFormats,
+    #[error("GPT PARTUUID {partuuid} is used by more than one partition")]
+    DuplicateGptUuid { partuuid: String },
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -627,7 +647,12 @@ fn encode_partlabel_reference(label: &str) -> String {
 /// equal the original component byte for byte: raw bytes the encoder
 /// would have escaped, escapes of bytes the encoder would have copied
 /// verbatim, and uppercase escape digits all fail this comparison as
-/// [`PartitionPathError::PartLabelNotCanonical`]. The decoded label is
+/// [`PartitionPathError::PartLabelNotCanonical`]. The component is
+/// also bounded before decoding: no successful upstream rendering
+/// exceeds [`MAX_PARTLABEL_COMPONENT_LENGTH`] bytes (see the
+/// constant), so longer components are rejected as
+/// [`PartitionPathError::PartLabelComponentTooLong`] regardless of
+/// what they would decode to. The decoded label is
 /// never rewritten or truncated: it must be valid UTF-8, must not
 /// contain control characters, and must fit the 36 UTF-16 code-unit
 /// limit of [`PartitionLabel`]. Characters such as spaces arrive
@@ -638,6 +663,9 @@ fn encode_partlabel_reference(label: &str) -> String {
 /// references are rejected as
 /// [`PartitionPathError::PartLabelTrailingSpace`].
 fn validate_partlabel_reference(name: &str) -> Result<(), PartitionPathError> {
+    if name.len() > MAX_PARTLABEL_COMPONENT_LENGTH {
+        return Err(PartitionPathError::PartLabelComponentTooLong);
+    }
     let decoded = decode_partlabel_reference(name)?;
     let label = String::from_utf8(decoded)
         .map_err(|_| PartitionPathError::PartLabelNotUtf8(name.to_owned()))?;
@@ -658,9 +686,35 @@ fn validate_partlabel_reference(name: &str) -> Result<(), PartitionPathError> {
     Ok(())
 }
 
+/// How device-path validation treats whitespace characters.
+///
+/// Device paths reject every whitespace character. The only exception
+/// is a PARTLABEL component: the encoder copies every valid multibyte
+/// UTF-8 sequence through verbatim (util-linux
+/// libblkid/src/encode.c), so a non-control Unicode whitespace
+/// character in a by-partlabel reference is part of the canonical
+/// rendering. In [`DevicePathWhitespace::AllowNonControl`] mode such
+/// characters pass the path checks and the encoder canonicality check
+/// decides, which also keeps raw ASCII whitespace noncanonical
+/// because the encoder escapes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DevicePathWhitespace {
+    Reject,
+    AllowNonControl,
+}
+
 fn validate_device_path(value: &str) -> Result<(), DevicePathError> {
+    validate_device_path_with(value, DevicePathWhitespace::Reject)
+}
+
+fn validate_device_path_with(
+    value: &str,
+    whitespace: DevicePathWhitespace,
+) -> Result<(), DevicePathError> {
     for (position, character) in value.chars().enumerate() {
-        if character.is_whitespace() || character.is_control() {
+        let rejected = character.is_control()
+            || character.is_whitespace() && whitespace == DevicePathWhitespace::Reject;
+        if rejected {
             return Err(DevicePathError::InvalidCharacter {
                 character,
                 position,
@@ -846,7 +900,12 @@ fn validate_partuuid_reference(name: &str) -> Result<PartitionUuid, PartitionPat
 /// `/dev/disk/sda1`, `/dev/foo/sda1`) names no symlink udev would
 /// create and fails as [`PartitionPathError::UnsupportedLayout`].
 fn validate_partition_path(value: &str) -> Result<String, PartitionPathError> {
-    validate_device_path(value)?;
+    let whitespace = if value.starts_with("/dev/disk/by-partlabel/") {
+        DevicePathWhitespace::AllowNonControl
+    } else {
+        DevicePathWhitespace::Reject
+    };
+    validate_device_path_with(value, whitespace)?;
     let rest = &value["/dev/".len()..];
     let components: Vec<&str> = rest.split('/').collect();
     match components.as_slice() {
@@ -871,7 +930,26 @@ fn validate_partition_path(value: &str) -> Result<String, PartitionPathError> {
     }
 }
 
+/// Validates the name of a `by-id` or `by-path` whole-disk alias.
+///
+/// Besides the `-partN` suffix form, device-mapper partitions named
+/// by kpartx carry the dm UUID `part<N>-<parent uuid>` (kpartx
+/// devmapper.c builds partition UUIDs as `part%d-` plus the parent
+/// UUID), so the by-id alias `dm-uuid-part<N>-...` names a partition
+/// even though it does not end in `-partN`. Unrelated names are not
+/// touched.
 fn validate_by_id_or_path_whole_disk(name: &str) -> Result<(), WholeDiskPathError> {
+    if let Some(rest) = name.strip_prefix("dm-uuid-part") {
+        let digits = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digits > 0 && rest[digits..].starts_with('-') {
+            return Err(WholeDiskPathError::PartitionReference {
+                name: name.to_owned(),
+            });
+        }
+    }
     if let Some(index) = name.rfind("-part") {
         let digits = &name[index + "-part".len()..];
         if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -1540,11 +1618,14 @@ impl StoragePreparationPlan {
             }
         }
         let mut mbr_signature: Option<u32> = None;
+        let mut gpt_identities: Vec<&str> = Vec::new();
         for partition in &partitions {
-            if let Some(PartitionUuidFormat::Mbr { signature, .. }) =
-                partition.part_uuid().map(PartitionUuid::kind)
-            {
-                match mbr_signature {
+            let Some(part_uuid) = partition.part_uuid() else {
+                continue;
+            };
+            match part_uuid.kind() {
+                PartitionUuidFormat::Gpt => gpt_identities.push(part_uuid.as_ref()),
+                PartitionUuidFormat::Mbr { signature, .. } => match mbr_signature {
                     Some(existing) => {
                         if existing != *signature {
                             return Err(StoragePlanError::MbrSignatureMismatch {
@@ -1554,7 +1635,17 @@ impl StoragePreparationPlan {
                         }
                     }
                     None => mbr_signature = Some(*signature),
-                }
+                },
+            }
+        }
+        if mbr_signature.is_some() && !gpt_identities.is_empty() {
+            return Err(StoragePlanError::MixedIdentityFormats);
+        }
+        for (index, identity) in gpt_identities.iter().enumerate() {
+            if gpt_identities[..index].contains(identity) {
+                return Err(StoragePlanError::DuplicateGptUuid {
+                    partuuid: (*identity).to_owned(),
+                });
             }
         }
         Ok(Self { device, partitions })
@@ -2205,6 +2296,75 @@ mod tests {
         assert!(
             PartitionPath::try_from(format!("/dev/disk/by-partlabel/{bmp_max}").as_str()).is_ok()
         );
+    }
+
+    #[test]
+    fn partlabel_references_obey_the_encoder_output_buffer_limit() {
+        // Every U+FDD0 noncharacter is escaped byte by byte, so 21 of
+        // them render as 21 * 12 = 252 component bytes while their
+        // decoded label is a valid 21-code-unit label.
+        let exact = "\\xef\\xb7\\x90".repeat(21);
+        assert_eq!(exact.len(), MAX_PARTLABEL_COMPONENT_LENGTH);
+        let label = String::from_utf8(decode_partlabel_reference(&exact).unwrap()).unwrap();
+        assert_eq!(label, "\u{FDD0}".repeat(21));
+        assert!(label.encode_utf16().count() <= MAX_PARTITION_LABEL_LENGTH);
+        assert!(
+            PartitionPath::try_from(format!("/dev/disk/by-partlabel/{exact}").as_str()).is_ok()
+        );
+
+        // One more character pushes the component past the buffer:
+        // the decoded label would still be valid, but no upstream
+        // rendering can reach that length.
+        let over = "\\xef\\xb7\\x90".repeat(22);
+        assert_eq!(over.len(), MAX_PARTLABEL_COMPONENT_LENGTH + 12);
+        assert_eq!(
+            PartitionPath::try_from(format!("/dev/disk/by-partlabel/{over}").as_str()),
+            Err(PartitionPathError::PartLabelComponentTooLong)
+        );
+
+        // The 36 UTF-16 code-unit limit keeps applying inside the
+        // component budget.
+        let overlong_label = "a".repeat(MAX_PARTITION_LABEL_LENGTH + 1);
+        assert_eq!(
+            PartitionPath::try_from(format!("/dev/disk/by-partlabel/{overlong_label}").as_str()),
+            Err(PartitionPathError::PartLabelTooLong)
+        );
+    }
+
+    #[test]
+    fn partlabel_references_accept_canonical_unicode_whitespace() {
+        // The encoder copies non-control Unicode whitespace through
+        // verbatim, so raw components of it are canonical; ASCII
+        // whitespace is escaped, so raw components of it are not.
+        assert!(PartitionPath::try_from("/dev/disk/by-partlabel/root\u{A0}disk").is_ok());
+        assert!(PartitionPath::try_from("/dev/disk/by-partlabel/root\u{3000}disk").is_ok());
+        assert_eq!(
+            PartitionPath::try_from("/dev/disk/by-partlabel/nixos root"),
+            Err(PartitionPathError::PartLabelNotCanonical(
+                "nixos root".to_owned()
+            ))
+        );
+        assert!(PartitionPath::try_from("/dev/disk/by-partlabel/nixos\\x20root").is_ok());
+
+        // Control characters stay rejected in raw components.
+        assert!(matches!(
+            PartitionPath::try_from("/dev/disk/by-partlabel/nixos\troot"),
+            Err(PartitionPathError::Device(
+                DevicePathError::InvalidCharacter { .. }
+            ))
+        ));
+
+        // Every other device-path type still rejects all whitespace.
+        assert!(matches!(
+            DevicePath::try_from("/dev/disk/by-partlabel/root\u{A0}disk"),
+            Err(DevicePathError::InvalidCharacter { .. })
+        ));
+        assert!(matches!(
+            WholeDiskPath::try_from("/dev/disk/root\u{A0}disk"),
+            Err(WholeDiskPathError::Device(
+                DevicePathError::InvalidCharacter { .. }
+            ))
+        ));
     }
 
     #[test]
@@ -3178,6 +3338,281 @@ mod tests {
     }
 
     #[test]
+    fn storage_plans_reject_mixed_gpt_and_mbr_identities() {
+        let device = WholeDiskPath::try_from("/dev/sda").unwrap();
+        let gpt_then_mbr = vec![
+            PartitionPlan::new(
+                PartitionNumber::try_from(1).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("123e4567-e89b-12d3-a456-426614174000").unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+            PartitionPlan::new(
+                PartitionNumber::try_from(2).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("1234abcd-02").unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+        ];
+        assert_eq!(
+            StoragePreparationPlan::new(device.clone(), gpt_then_mbr),
+            Err(StoragePlanError::MixedIdentityFormats)
+        );
+
+        let mbr_then_gpt = vec![
+            PartitionPlan::new(
+                PartitionNumber::try_from(1).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("1234abcd-01").unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+            PartitionPlan::new(
+                PartitionNumber::try_from(2).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("c6d9e55b-2d3a-4a4e-9b1f-2f9d6b1f1a01").unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+        ];
+        assert_eq!(
+            StoragePreparationPlan::new(device, mbr_then_gpt),
+            Err(StoragePlanError::MixedIdentityFormats)
+        );
+    }
+
+    #[test]
+    fn storage_plans_reject_duplicate_gpt_identities() {
+        let device = WholeDiskPath::try_from("/dev/sda").unwrap();
+        let duplicate = vec![
+            PartitionPlan::new(
+                PartitionNumber::try_from(1).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("123e4567-e89b-12d3-a456-426614174000").unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+            PartitionPlan::new(
+                PartitionNumber::try_from(2).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("123e4567-e89b-12d3-a456-426614174000").unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+        ];
+        assert_eq!(
+            StoragePreparationPlan::new(device.clone(), duplicate),
+            Err(StoragePlanError::DuplicateGptUuid {
+                partuuid: "123e4567-e89b-12d3-a456-426614174000".to_owned(),
+            })
+        );
+
+        let case_variant = vec![
+            PartitionPlan::new(
+                PartitionNumber::try_from(1).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("123E4567-E89B-12D3-A456-426614174000").unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+            PartitionPlan::new(
+                PartitionNumber::try_from(2).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("123e4567-e89b-12d3-a456-426614174000").unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+        ];
+        assert_eq!(
+            StoragePreparationPlan::new(device.clone(), case_variant),
+            Err(StoragePlanError::DuplicateGptUuid {
+                partuuid: "123e4567-e89b-12d3-a456-426614174000".to_owned(),
+            })
+        );
+
+        let non_adjacent = vec![
+            PartitionPlan::new(
+                PartitionNumber::try_from(1).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("123e4567-e89b-12d3-a456-426614174000").unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+            PartitionPlan::new(
+                PartitionNumber::try_from(2).unwrap(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+            PartitionPlan::new(
+                PartitionNumber::try_from(3).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("123e4567-e89b-12d3-a456-426614174000").unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+        ];
+        assert_eq!(
+            StoragePreparationPlan::new(device.clone(), non_adjacent),
+            Err(StoragePlanError::DuplicateGptUuid {
+                partuuid: "123e4567-e89b-12d3-a456-426614174000".to_owned(),
+            })
+        );
+
+        let distinct = vec![
+            PartitionPlan::new(
+                PartitionNumber::try_from(1).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("123e4567-e89b-12d3-a456-426614174000").unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+            PartitionPlan::new(
+                PartitionNumber::try_from(2).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("c6d9e55b-2d3a-4a4e-9b1f-2f9d6b1f1a01").unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+        ];
+        assert!(StoragePreparationPlan::new(device.clone(), distinct).is_ok());
+
+        let distinct_with_omitted = vec![
+            PartitionPlan::new(
+                PartitionNumber::try_from(1).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("123e4567-e89b-12d3-a456-426614174000").unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+            PartitionPlan::new(
+                PartitionNumber::try_from(2).unwrap(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+            PartitionPlan::new(
+                PartitionNumber::try_from(3).unwrap(),
+                None,
+                Some(PartitionUuid::try_from("c6d9e55b-2d3a-4a4e-9b1f-2f9d6b1f1a01").unwrap()),
+                None,
+                None,
+            )
+            .unwrap(),
+        ];
+        assert!(StoragePreparationPlan::new(device, distinct_with_omitted).is_ok());
+    }
+
+    #[test]
+    fn storage_plan_json_enforces_one_identity_format() {
+        let invalid = serde_json::json!({
+            "device": "/dev/sda",
+            "partitions": [
+                {
+                    "number": 1,
+                    "size": null,
+                    "partuuid": "123e4567-e89b-12d3-a456-426614174000",
+                    "label": null,
+                    "filesystem": null,
+                },
+                {
+                    "number": 2,
+                    "size": null,
+                    "partuuid": "1234abcd-02",
+                    "label": null,
+                    "filesystem": null,
+                }
+            ],
+        });
+        assert!(serde_json::from_value::<StoragePreparationPlan>(invalid).is_err());
+        let valid = serde_json::json!({
+            "device": "/dev/sda",
+            "partitions": [
+                {
+                    "number": 1,
+                    "size": null,
+                    "partuuid": "123e4567-e89b-12d3-a456-426614174000",
+                    "label": null,
+                    "filesystem": null,
+                },
+                {
+                    "number": 2,
+                    "size": null,
+                    "partuuid": null,
+                    "label": null,
+                    "filesystem": null,
+                }
+            ],
+        });
+        let plan: StoragePreparationPlan = serde_json::from_value(valid).unwrap();
+        assert_eq!(plan.partitions().len(), 2);
+    }
+
+    #[test]
+    fn storage_plan_json_enforces_unique_gpt_identities() {
+        let invalid = serde_json::json!({
+            "device": "/dev/sda",
+            "partitions": [
+                {
+                    "number": 1,
+                    "size": null,
+                    "partuuid": "123E4567-E89B-12D3-A456-426614174000",
+                    "label": null,
+                    "filesystem": null,
+                },
+                {
+                    "number": 2,
+                    "size": null,
+                    "partuuid": "123e4567-e89b-12d3-a456-426614174000",
+                    "label": null,
+                    "filesystem": null,
+                }
+            ],
+        });
+        assert!(serde_json::from_value::<StoragePreparationPlan>(invalid).is_err());
+        let valid = serde_json::json!({
+            "device": "/dev/sda",
+            "partitions": [
+                {
+                    "number": 1,
+                    "size": null,
+                    "partuuid": "123e4567-e89b-12d3-a456-426614174000",
+                    "label": null,
+                    "filesystem": null,
+                },
+                {
+                    "number": 2,
+                    "size": null,
+                    "partuuid": "c6d9e55b-2d3a-4a4e-9b1f-2f9d6b1f1a01",
+                    "label": null,
+                    "filesystem": null,
+                }
+            ],
+        });
+        let plan: StoragePreparationPlan = serde_json::from_value(valid).unwrap();
+        assert_eq!(plan.partitions().len(), 2);
+    }
+
+    #[test]
     fn storage_plan_json_enforces_one_mbr_disk_signature() {
         let invalid = serde_json::json!({
             "device": "/dev/sda",
@@ -3337,6 +3772,7 @@ mod tests {
             "/dev/disk/by-id/usb-SanDisk_Cruzer_4C531001540115105192-0:0",
             "/dev/disk/by-path/pci-0000:03:00.0-ata-1",
             "/dev/disk/by-path/pci-0000:03:00.0-ata-1.0",
+            "/dev/disk/by-id/dm-uuid-mpath-3600508b1001c23e",
         ];
         for path in accepted {
             let parsed =
@@ -3417,6 +3853,8 @@ mod tests {
             "/dev/disk/by-id/ata-WDC_WD40EFRX-part1",
             "/dev/disk/by-path/pci-0000:03:00.0-ata-1-part2",
             "/dev/disk/by-id/wwn-0x50014ee2b0b5c94a-part1",
+            "/dev/disk/by-id/dm-uuid-part1-mpath-3600508b1001c23e",
+            "/dev/disk/by-id/dm-uuid-part12-mpath-3600508b1001c23e",
         ];
         for path in rejected {
             let name = path.rsplit('/').next().unwrap().to_owned();

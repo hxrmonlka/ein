@@ -21,7 +21,7 @@ fn help_exits_successfully_and_shows_usage() {
 
 #[test]
 fn version_command_prints_the_package_version() {
-    let output = ein().arg("version").output().unwrap();
+    let output = ein().arg("version").env_remove("EIN_LOG").output().unwrap();
     assert!(output.status.success());
     let expected = format!("ein {}", env!("CARGO_PKG_VERSION"));
     assert_eq!(stdout_of(&output).trim(), expected);

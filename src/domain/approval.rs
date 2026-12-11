@@ -126,9 +126,12 @@ impl ApprovalState {
     ) -> Result<Self, ApprovalTransitionError> {
         match self {
             Self::NotRequired => Err(ApprovalTransitionError::NotRequired),
-            Self::Granted(_) | Self::Rejected(_) => {
-                Err(ApprovalTransitionError::AlreadyRecorded { decision })
-            }
+            Self::Granted(_) => Err(ApprovalTransitionError::AlreadyRecorded {
+                decision: ApprovalDecision::Granted,
+            }),
+            Self::Rejected(_) => Err(ApprovalTransitionError::AlreadyRecorded {
+                decision: ApprovalDecision::Rejected,
+            }),
             Self::Pending(required) => {
                 if required != reason {
                     return Err(ApprovalTransitionError::ReasonMismatch {
@@ -235,9 +238,33 @@ mod tests {
         assert_eq!(
             granted.record(ApprovalReason::SystemChange, ApprovalDecision::Rejected),
             Err(ApprovalTransitionError::AlreadyRecorded {
-                decision: ApprovalDecision::Rejected
+                decision: ApprovalDecision::Granted
             })
         );
+    }
+
+    #[test]
+    fn already_recorded_reports_the_stored_decision() {
+        let granted = ApprovalState::Granted(ApprovalReason::OperatorRequested);
+        for decision in [ApprovalDecision::Granted, ApprovalDecision::Rejected] {
+            assert_eq!(
+                granted.record(ApprovalReason::OperatorRequested, decision),
+                Err(ApprovalTransitionError::AlreadyRecorded {
+                    decision: ApprovalDecision::Granted
+                }),
+                "{decision}"
+            );
+        }
+        let rejected = ApprovalState::Rejected(ApprovalReason::OperatorRequested);
+        for decision in [ApprovalDecision::Granted, ApprovalDecision::Rejected] {
+            assert_eq!(
+                rejected.record(ApprovalReason::OperatorRequested, decision),
+                Err(ApprovalTransitionError::AlreadyRecorded {
+                    decision: ApprovalDecision::Rejected
+                }),
+                "{decision}"
+            );
+        }
     }
 
     #[test]
@@ -264,7 +291,7 @@ mod tests {
                 ApprovalDecision::Granted
             ),
             Err(ApprovalTransitionError::AlreadyRecorded {
-                decision: ApprovalDecision::Granted
+                decision: ApprovalDecision::Rejected
             })
         );
     }

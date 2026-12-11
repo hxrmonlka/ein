@@ -1048,7 +1048,9 @@ mod tests {
             assert_eq!(
                 progress.record_approval(ApprovalReason::StorageDestruction, decision),
                 Err(PlanProgressError::Approval(
-                    ApprovalTransitionError::AlreadyRecorded { decision }
+                    ApprovalTransitionError::AlreadyRecorded {
+                        decision: ApprovalDecision::Granted
+                    }
                 )),
                 "{decision}"
             );
