@@ -1,3 +1,5 @@
 pub mod request;
 
-pub use request::{Argument, Cancellation, CommandRequest, EnvValue, ExecutionContext};
+pub use request::{
+    Argument, Cancellation, CommandRequest, CommandSummary, EnvValue, ExecutionContext,
+};

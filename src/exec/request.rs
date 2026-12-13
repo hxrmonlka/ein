@@ -1,8 +1,92 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+pub const REDACTED: &str = "[REDACTED]";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandSummary {
+    program: String,
+    arguments: Vec<String>,
+    working_directory: Option<PathBuf>,
+    environment: BTreeMap<String, Option<String>>,
+}
+
+impl CommandSummary {
+    pub fn program(&self) -> &str {
+        &self.program
+    }
+
+    pub fn arguments(&self) -> &[String] {
+        &self.arguments
+    }
+
+    pub fn working_directory(&self) -> Option<&Path> {
+        self.working_directory.as_deref()
+    }
+
+    pub fn environment(&self) -> &BTreeMap<String, Option<String>> {
+        &self.environment
+    }
+}
+
+impl From<&CommandRequest> for CommandSummary {
+    fn from(request: &CommandRequest) -> Self {
+        Self {
+            program: request.program.clone(),
+            arguments: request
+                .arguments
+                .iter()
+                .map(|argument| {
+                    if argument.is_sensitive() {
+                        REDACTED.to_owned()
+                    } else {
+                        argument.value().to_owned()
+                    }
+                })
+                .collect(),
+            working_directory: request.working_directory.clone(),
+            environment: request
+                .environment
+                .iter()
+                .map(|(key, value)| {
+                    let rendered = if value.is_sensitive() {
+                        None
+                    } else {
+                        Some(value.value().to_owned())
+                    };
+                    (key.clone(), rendered)
+                })
+                .collect(),
+        }
+    }
+}
+
+impl fmt::Display for CommandSummary {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.program)?;
+        for argument in &self.arguments {
+            write!(formatter, " {argument}")?;
+        }
+        if let Some(directory) = &self.working_directory {
+            write!(formatter, " (cwd {})", directory.display())?;
+        }
+        if !self.environment.is_empty() {
+            formatter.write_str(" (env")?;
+            for (key, value) in &self.environment {
+                match value {
+                    Some(value) => write!(formatter, " {key}={value}")?,
+                    None => write!(formatter, " {key}={REDACTED}")?,
+                }
+            }
+            formatter.write_str(")")?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Argument {
@@ -217,6 +301,10 @@ impl CommandRequest {
     pub const fn context(&self) -> &ExecutionContext {
         &self.context
     }
+
+    pub fn summary(&self) -> CommandSummary {
+        CommandSummary::from(self)
+    }
 }
 
 #[cfg(test)]
@@ -324,5 +412,60 @@ mod tests {
         cancellation.cancel();
         assert!(observer.is_cancelled());
         assert_ne!(cancellation, Cancellation::new());
+    }
+
+    #[test]
+    fn summaries_redact_sensitive_arguments_in_place() {
+        let request = CommandRequest::new("attic", storage())
+            .arg_value("push")
+            .arg_secret("super-secret-token");
+
+        let summary = request.summary();
+        assert_eq!(summary.program(), "attic");
+        assert_eq!(summary.arguments(), ["push", REDACTED]);
+        assert!(summary.working_directory().is_none());
+        assert!(summary.environment().is_empty());
+    }
+
+    #[test]
+    fn summaries_redact_sensitive_environment_values() {
+        let request = CommandRequest::new("attic", storage())
+            .env("CACHE_ENDPOINT", "https://cache.example")
+            .secret_env("ATTIC_TOKEN", "super-secret-token");
+
+        let summary = request.summary();
+        assert_eq!(
+            summary.environment().get("CACHE_ENDPOINT"),
+            Some(&Some("https://cache.example".to_owned()))
+        );
+        assert_eq!(summary.environment().get("ATTIC_TOKEN"), Some(&None));
+    }
+
+    #[test]
+    fn summary_display_renders_the_redacted_command_context() {
+        let request = CommandRequest::new("attic", storage())
+            .arg_value("push")
+            .arg_secret("super-secret-token")
+            .with_working_directory("/tmp/work")
+            .env("CACHE_ENDPOINT", "https://cache.example")
+            .secret_env("ATTIC_TOKEN", "super-secret-token");
+
+        let rendered = request.summary().to_string();
+        assert_eq!(
+            rendered,
+            "attic push [REDACTED] (cwd /tmp/work) (env ATTIC_TOKEN=[REDACTED] CACHE_ENDPOINT=https://cache.example)"
+        );
+        assert!(!rendered.contains("super-secret-token"));
+    }
+
+    #[test]
+    fn summaries_carry_no_secret_in_display_or_debug() {
+        let request = CommandRequest::new("attic", storage())
+            .arg_secret("super-secret-token")
+            .secret_env("ATTIC_TOKEN", "super-secret-token");
+
+        let summary = request.summary();
+        assert!(!summary.to_string().contains("super-secret-token"));
+        assert!(!format!("{summary:?}").contains("super-secret-token"));
     }
 }
