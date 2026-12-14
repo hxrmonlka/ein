@@ -274,7 +274,7 @@ mod tests {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, Once};
     use tracing_subscriber::EnvFilter;
     use tracing_subscriber::fmt::MakeWriter;
     use tracing_subscriber::prelude::*;
@@ -328,6 +328,25 @@ mod tests {
                     .with_writer(buffer.clone())
                     .compact(),
             )
+    }
+
+    fn capture_logs(buffer: &LogBuffer, body: impl FnOnce()) {
+        init_shared_diagnostics();
+        tracing::subscriber::with_default(log_subscriber(buffer), || {
+            tracing::callsite::rebuild_interest_cache();
+            body();
+        });
+    }
+
+    fn init_shared_diagnostics() {
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(
+                tracing_subscriber::fmt()
+                    .with_writer(std::io::sink)
+                    .finish(),
+            );
+        });
     }
 
     struct TempDir(PathBuf);
@@ -580,7 +599,7 @@ mod tests {
         .with_timeout(Duration::from_secs(30))
         .with_cancellation(cancellation);
 
-        tracing::subscriber::with_default(log_subscriber(&buffer), || {
+        capture_logs(&buffer, || {
             ProcessExecutor.run(&request);
         });
 
@@ -602,7 +621,7 @@ mod tests {
         )
         .arg_value("hello");
 
-        tracing::subscriber::with_default(log_subscriber(&buffer), || {
+        capture_logs(&buffer, || {
             ProcessExecutor.run(&request);
         });
 
@@ -623,7 +642,7 @@ mod tests {
             ExecutionContext::new("storage").with_stage("prepare-storage"),
         );
 
-        tracing::subscriber::with_default(log_subscriber(&buffer), || {
+        capture_logs(&buffer, || {
             ProcessExecutor.run(&request);
         });
 
