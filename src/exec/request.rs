@@ -88,10 +88,25 @@ impl fmt::Display for CommandSummary {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Argument {
     value: String,
     sensitive: bool,
+}
+
+impl fmt::Debug for Argument {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let value = if self.sensitive {
+            REDACTED
+        } else {
+            self.value.as_str()
+        };
+        formatter
+            .debug_struct("Argument")
+            .field("value", &value)
+            .field("sensitive", &self.sensitive)
+            .finish()
+    }
 }
 
 impl Argument {
@@ -118,10 +133,25 @@ impl Argument {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EnvValue {
     value: String,
     sensitive: bool,
+}
+
+impl fmt::Debug for EnvValue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let value = if self.sensitive {
+            REDACTED
+        } else {
+            self.value.as_str()
+        };
+        formatter
+            .debug_struct("EnvValue")
+            .field("value", &value)
+            .field("sensitive", &self.sensitive)
+            .finish()
+    }
 }
 
 impl EnvValue {
@@ -212,7 +242,7 @@ impl PartialEq for Cancellation {
 
 impl Eq for Cancellation {}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CommandRequest {
     program: String,
     arguments: Vec<Argument>,
@@ -221,6 +251,17 @@ pub struct CommandRequest {
     timeout: Option<Duration>,
     cancellation: Option<Cancellation>,
     context: ExecutionContext,
+}
+
+impl fmt::Debug for CommandRequest {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CommandRequest")
+            .field("command", &self.summary())
+            .field("timeout", &self.timeout)
+            .field("context", &self.context)
+            .finish()
+    }
 }
 
 impl CommandRequest {
@@ -456,6 +497,48 @@ mod tests {
             "attic push [REDACTED] (cwd /tmp/work) (env ATTIC_TOKEN=[REDACTED] CACHE_ENDPOINT=https://cache.example)"
         );
         assert!(!rendered.contains("super-secret-token"));
+    }
+
+    #[test]
+    fn sensitive_argument_debug_output_stays_redacted() {
+        let argument = Argument::secret("ein-debug-secret-argument");
+        let rendered = format!("{argument:?}");
+        assert!(
+            !rendered.contains("ein-debug-secret-argument"),
+            "{rendered}"
+        );
+        assert!(rendered.contains(REDACTED), "{rendered}");
+
+        let plain = Argument::plain("visible-value");
+        assert!(format!("{plain:?}").contains("visible-value"));
+    }
+
+    #[test]
+    fn sensitive_environment_debug_output_stays_redacted() {
+        let value = EnvValue::secret("ein-debug-secret-env");
+        let rendered = format!("{value:?}");
+        assert!(!rendered.contains("ein-debug-secret-env"), "{rendered}");
+        assert!(rendered.contains(REDACTED), "{rendered}");
+
+        let plain = EnvValue::plain("visible-value");
+        assert!(format!("{plain:?}").contains("visible-value"));
+    }
+
+    #[test]
+    fn request_debug_output_hides_secret_arguments_and_environment() {
+        let request = CommandRequest::new("attic", storage())
+            .arg_value("push")
+            .arg_secret("ein-debug-secret-argument")
+            .secret_env("ATTIC_TOKEN", "ein-debug-secret-env");
+
+        let rendered = format!("{request:?}");
+        assert!(
+            !rendered.contains("ein-debug-secret-argument"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("ein-debug-secret-env"), "{rendered}");
+        assert!(rendered.contains(REDACTED), "{rendered}");
+        assert!(rendered.contains("ATTIC_TOKEN"), "{rendered}");
     }
 
     #[test]

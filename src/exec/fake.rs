@@ -1,17 +1,30 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::fmt;
 use std::time::Duration;
 
 use crate::exec::executor::Executor;
 use crate::exec::request::CommandRequest;
 use crate::exec::result::{ExecutionOutcome, ExecutionReport, LaunchFailure, ProcessExit};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PlannedOutcome {
     outcome: ExecutionOutcome,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     duration: Duration,
+}
+
+impl fmt::Debug for PlannedOutcome {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PlannedOutcome")
+            .field("outcome", &self.outcome)
+            .field("stdout_bytes", &self.stdout.len())
+            .field("stderr_bytes", &self.stderr.len())
+            .field("duration", &self.duration)
+            .finish()
+    }
 }
 
 impl PlannedOutcome {
@@ -68,10 +81,20 @@ impl PlannedOutcome {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct FakeExecutor {
     planned: RefCell<VecDeque<PlannedOutcome>>,
     requests: RefCell<Vec<CommandRequest>>,
+}
+
+impl fmt::Debug for FakeExecutor {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FakeExecutor")
+            .field("planned", &self.planned.borrow().len())
+            .field("requests", &self.requests.borrow().len())
+            .finish()
+    }
 }
 
 impl FakeExecutor {
@@ -281,6 +304,42 @@ mod tests {
         assert!(!rendered.contains("sekret-token"), "{rendered}");
         assert!(report.stdout_lossy().is_empty());
         assert!(report.stderr_lossy().is_empty());
+    }
+
+    #[test]
+    fn planned_outcome_debug_output_does_not_expose_output() {
+        let planned = PlannedOutcome::success()
+            .stdout("ein-debug-planned-stdout-secret\n")
+            .stderr("ein-debug-planned-stderr-secret\n");
+        let rendered = format!("{planned:?}");
+        assert!(
+            !rendered.contains("ein-debug-planned-stdout-secret"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("ein-debug-planned-stderr-secret"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn fake_executor_debug_output_does_not_expose_recorded_secrets() {
+        let fake = FakeExecutor::new();
+        fake.plan(PlannedOutcome::success().stdout("ein-debug-stdout-secret\n"));
+        fake.run(
+            &CommandRequest::new("nix", context())
+                .arg_secret("ein-debug-secret-argument")
+                .secret_env("ATTIC_TOKEN", "ein-debug-secret-env"),
+        );
+
+        let rendered = format!("{fake:?}");
+        assert!(
+            !rendered.contains("ein-debug-secret-argument"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("ein-debug-secret-env"), "{rendered}");
+        assert!(!rendered.contains("ein-debug-stdout-secret"), "{rendered}");
+        assert!(rendered.contains("requests: 1"), "{rendered}");
     }
 
     #[test]

@@ -78,7 +78,7 @@ impl ExecutionOutcome {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ExecutionReport {
     summary: CommandSummary,
     context: ExecutionContext,
@@ -86,6 +86,20 @@ pub struct ExecutionReport {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     duration: Duration,
+}
+
+impl fmt::Debug for ExecutionReport {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ExecutionReport")
+            .field("summary", &self.summary)
+            .field("context", &self.context)
+            .field("outcome", &self.outcome)
+            .field("stdout_bytes", &self.stdout.len())
+            .field("stderr_bytes", &self.stderr.len())
+            .field("duration", &self.duration)
+            .finish()
+    }
 }
 
 impl ExecutionReport {
@@ -350,6 +364,23 @@ mod tests {
         assert_eq!(report.stdout_lossy(), "formatted\n");
         assert_eq!(report.stderr_lossy(), "warned\n");
         assert_eq!(report.duration(), Duration::from_millis(40));
+    }
+
+    #[test]
+    fn report_debug_output_does_not_expose_captured_output() {
+        let report = ExecutionReport::new(
+            summary(),
+            context(),
+            ExecutionOutcome::Completed(ProcessExit::Code(0)),
+            b"ein-debug-stdout-secret\n".to_vec(),
+            b"ein-debug-stderr-secret\n".to_vec(),
+            Duration::from_millis(40),
+        );
+        let rendered = format!("{report:?}");
+        assert!(!rendered.contains("ein-debug-stdout-secret"), "{rendered}");
+        assert!(!rendered.contains("ein-debug-stderr-secret"), "{rendered}");
+        assert!(rendered.contains("stdout_bytes"), "{rendered}");
+        assert!(rendered.contains("stderr_bytes"), "{rendered}");
     }
 
     #[test]
