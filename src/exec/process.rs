@@ -92,14 +92,105 @@ fn launch_failure_of(error: &std::io::Error) -> LaunchFailure {
     }
 }
 
+fn log_start(request: &CommandRequest) {
+    tracing::info!(
+        subsystem = request.context().subsystem(),
+        stage = request.context().stage(),
+        command = %request.summary(),
+        timeout_ms = request
+            .timeout()
+            .map(|timeout| timeout.as_millis() as u64),
+        "executing command"
+    );
+}
+
+fn log_completion(request: &CommandRequest, outcome: &ExecutionOutcome, duration: Duration) {
+    let subsystem = request.context().subsystem();
+    let stage = request.context().stage();
+    let command = request.summary();
+    let duration_ms = duration.as_millis() as u64;
+    let category = outcome.category();
+    match outcome {
+        ExecutionOutcome::Completed(ProcessExit::Code(0)) => {
+            tracing::info!(
+                subsystem,
+                stage,
+                command = %command,
+                duration_ms,
+                category,
+                exit_code = 0,
+                "command completed"
+            );
+        }
+        ExecutionOutcome::Completed(ProcessExit::Code(code)) => {
+            tracing::warn!(
+                subsystem,
+                stage,
+                command = %command,
+                duration_ms,
+                category,
+                exit_code = *code,
+                "command completed"
+            );
+        }
+        ExecutionOutcome::Completed(ProcessExit::Signal(signal)) => {
+            tracing::event!(
+                tracing::Level::WARN,
+                subsystem,
+                stage,
+                command = %command,
+                duration_ms,
+                category,
+                exit_signal = *signal,
+                "command completed"
+            );
+        }
+        ExecutionOutcome::LaunchFailed(failure) => {
+            tracing::event!(
+                tracing::Level::ERROR,
+                subsystem,
+                stage,
+                command = %command,
+                duration_ms,
+                category,
+                failure = %failure,
+                "command failed to launch"
+            );
+        }
+        ExecutionOutcome::TimedOut => {
+            tracing::event!(
+                tracing::Level::ERROR,
+                subsystem,
+                stage,
+                command = %command,
+                duration_ms,
+                category,
+                "command timed out"
+            );
+        }
+        ExecutionOutcome::Cancelled => {
+            tracing::event!(
+                tracing::Level::WARN,
+                subsystem,
+                stage,
+                command = %command,
+                duration_ms,
+                category,
+                "command cancelled"
+            );
+        }
+    }
+}
+
 impl Executor for ProcessExecutor {
     fn run(&self, request: &CommandRequest) -> ExecutionReport {
         let start = Instant::now();
+        log_start(request);
         if request
             .cancellation()
             .is_some_and(Cancellation::is_cancelled)
         {
-            return ExecutionReport::new(
+            let report = ExecutionReport::new(
                 request.summary(),
                 *request.context(),
                 ExecutionOutcome::Cancelled,
@@ -107,6 +198,8 @@ impl Executor for ProcessExecutor {
                 Vec::new(),
                 start.elapsed(),
             );
+            log_completion(request, report.outcome(), report.duration());
+            return report;
         }
 
         let mut command = Command::new(request.program());
@@ -125,7 +218,7 @@ impl Executor for ProcessExecutor {
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
-                return ExecutionReport::new(
+                let report = ExecutionReport::new(
                     request.summary(),
                     *request.context(),
                     ExecutionOutcome::LaunchFailed(launch_failure_of(&error)),
@@ -133,6 +226,8 @@ impl Executor for ProcessExecutor {
                     Vec::new(),
                     start.elapsed(),
                 );
+                log_completion(request, report.outcome(), report.duration());
+                return report;
             }
         };
 
@@ -158,14 +253,16 @@ impl Executor for ProcessExecutor {
                 message: format!("failed to supervise process: {message}"),
             }),
         };
-        ExecutionReport::new(
+        let report = ExecutionReport::new(
             request.summary(),
             *request.context(),
             outcome,
             stdout,
             stderr,
             duration,
-        )
+        );
+        log_completion(request, report.outcome(), report.duration());
+        report
     }
 }
 
@@ -174,11 +271,63 @@ mod tests {
     use super::*;
     use crate::exec::request::ExecutionContext;
     use std::fs;
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::EnvFilter;
+    use tracing_subscriber::fmt::MakeWriter;
+    use tracing_subscriber::prelude::*;
 
     const fn test_context() -> ExecutionContext {
         ExecutionContext::new("test").with_stage("process")
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+    impl LogBuffer {
+        fn contents(&self) -> String {
+            let sink = self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            String::from_utf8(sink.clone()).expect("logs should be utf-8")
+        }
+    }
+
+    impl Write for LogBuffer {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            let mut sink = self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            sink.extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for LogBuffer {
+        type Writer = LogBuffer;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    fn log_subscriber(buffer: &LogBuffer) -> impl tracing::Subscriber + use<> {
+        tracing_subscriber::registry()
+            .with(EnvFilter::new("debug"))
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(buffer.clone())
+                    .compact(),
+            )
     }
 
     struct TempDir(PathBuf);
@@ -416,5 +565,72 @@ mod tests {
         assert_eq!(report.outcome(), &ExecutionOutcome::Cancelled);
         assert!(report.stdout().is_empty());
         assert!(report.duration() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn start_logs_identify_the_subsystem_stage_and_redacted_command() {
+        let buffer = LogBuffer::default();
+        let cancellation = Cancellation::new();
+        cancellation.cancel();
+        let request = CommandRequest::new(
+            "echo",
+            ExecutionContext::new("storage").with_stage("prepare-storage"),
+        )
+        .arg_secret("super-secret-token")
+        .with_timeout(Duration::from_secs(30))
+        .with_cancellation(cancellation);
+
+        tracing::subscriber::with_default(log_subscriber(&buffer), || {
+            ProcessExecutor.run(&request);
+        });
+
+        let logs = buffer.contents();
+        assert!(logs.contains("executing command"), "{logs}");
+        assert!(logs.contains("subsystem=\"storage\""), "{logs}");
+        assert!(logs.contains("stage=\"prepare-storage\""), "{logs}");
+        assert!(logs.contains("timeout_ms=30000"), "{logs}");
+        assert!(logs.contains("[REDACTED]"), "{logs}");
+        assert!(!logs.contains("super-secret-token"), "{logs}");
+    }
+
+    #[test]
+    fn completion_logs_carry_exit_status_duration_and_category() {
+        let buffer = LogBuffer::default();
+        let request = CommandRequest::new(
+            "echo",
+            ExecutionContext::new("storage").with_stage("prepare-storage"),
+        )
+        .arg_value("hello");
+
+        tracing::subscriber::with_default(log_subscriber(&buffer), || {
+            ProcessExecutor.run(&request);
+        });
+
+        let logs = buffer.contents();
+        assert!(logs.contains("command completed"), "{logs}");
+        assert!(logs.contains("subsystem=\"storage\""), "{logs}");
+        assert!(logs.contains("stage=\"prepare-storage\""), "{logs}");
+        assert!(logs.contains("category=\"exit-success\""), "{logs}");
+        assert!(logs.contains("exit_code=0"), "{logs}");
+        assert!(logs.contains("duration_ms="), "{logs}");
+    }
+
+    #[test]
+    fn launch_failure_logs_carry_the_category_and_cause() {
+        let buffer = LogBuffer::default();
+        let request = CommandRequest::new(
+            "ein-definitely-missing-executable",
+            ExecutionContext::new("storage").with_stage("prepare-storage"),
+        );
+
+        tracing::subscriber::with_default(log_subscriber(&buffer), || {
+            ProcessExecutor.run(&request);
+        });
+
+        let logs = buffer.contents();
+        assert!(logs.contains("command failed to launch"), "{logs}");
+        assert!(logs.contains("category=\"launch-not-found\""), "{logs}");
+        assert!(logs.contains("executable not found"), "{logs}");
+        assert!(logs.contains("duration_ms="), "{logs}");
     }
 }
