@@ -157,29 +157,46 @@ fn wait(child: &mut Child, deadline: Option<Instant>, cancellation: Option<&Canc
     }
     loop {
         if cancellation.is_some_and(Cancellation::is_cancelled) {
-            if let Ok(Some(status)) = child.try_wait() {
-                return Wait::Exited(status);
-            }
-            let _ = terminate(child);
-            return Wait::Cancelled;
+            let check = child.try_wait();
+            return race_outcome(child, check, RaceReason::Cancelled);
         }
         match child.try_wait() {
             Ok(Some(status)) => return Wait::Exited(status),
             Ok(None) => {}
-            Err(error) => {
-                return Wait::Supervision(supervision_failure(child, error.to_string()));
-            }
+            Err(error) => return Wait::Supervision(supervision_failure(child, error.to_string())),
         }
         if let Some(deadline) = deadline {
             if Instant::now() >= deadline {
-                if let Ok(Some(status)) = child.try_wait() {
-                    return Wait::Exited(status);
-                }
-                let _ = terminate(child);
-                return Wait::TimedOut;
+                let check = child.try_wait();
+                return race_outcome(child, check, RaceReason::TimedOut);
             }
         }
         thread::sleep(POLL_QUANTUM);
+    }
+}
+
+enum RaceReason {
+    TimedOut,
+    Cancelled,
+}
+
+fn race_outcome(
+    child: &mut Child,
+    check: std::io::Result<Option<ExitStatus>>,
+    reason: RaceReason,
+) -> Wait {
+    match check {
+        // The child finished on its own just as the deadline or cancellation
+        // arrived, so its real exit status wins over the requested outcome.
+        Ok(Some(status)) => Wait::Exited(status),
+        Ok(None) => {
+            let _ = terminate(child);
+            match reason {
+                RaceReason::TimedOut => Wait::TimedOut,
+                RaceReason::Cancelled => Wait::Cancelled,
+            }
+        }
+        Err(error) => Wait::Supervision(supervision_failure(child, error.to_string())),
     }
 }
 
@@ -715,6 +732,66 @@ mod tests {
         } else {
             panic!("expected a launch failure");
         }
+    }
+
+    fn spawn_sleep() -> Child {
+        Command::new("sleep")
+            .arg("30")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sleep should spawn")
+    }
+
+    #[test]
+    fn supervision_errors_in_the_final_race_check_are_not_swallowed() {
+        let mut child = spawn_sleep();
+        let expected = std::io::Error::from_raw_os_error(libc::EIO).to_string();
+
+        for reason in [RaceReason::TimedOut, RaceReason::Cancelled] {
+            let failure = std::io::Error::from_raw_os_error(libc::EIO);
+            let waited = race_outcome(&mut child, Err(failure), reason);
+
+            match waited {
+                Wait::Supervision(supervision) => {
+                    assert_eq!(
+                        supervision.message, expected,
+                        "the original supervision error must be preserved"
+                    );
+                    assert!(
+                        supervision.cleanup.is_none(),
+                        "cleanup of the managed child should have succeeded: {:?}",
+                        supervision.cleanup
+                    );
+                }
+                _ => panic!("a supervision failure must not become a timeout or cancellation"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_final_race_check_terminates_running_children_and_preserves_the_reason() {
+        let mut timed_out_child = spawn_sleep();
+        assert!(matches!(
+            race_outcome(&mut timed_out_child, Ok(None), RaceReason::TimedOut),
+            Wait::TimedOut
+        ));
+        assert!(
+            timed_out_child
+                .try_wait()
+                .is_ok_and(|state| state.is_some())
+        );
+
+        let mut cancelled_child = spawn_sleep();
+        assert!(matches!(
+            race_outcome(&mut cancelled_child, Ok(None), RaceReason::Cancelled),
+            Wait::Cancelled
+        ));
+        assert!(
+            cancelled_child
+                .try_wait()
+                .is_ok_and(|state| state.is_some())
+        );
     }
 
     #[test]
