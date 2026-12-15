@@ -3,6 +3,9 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+
 use crate::exec::executor::Executor;
 use crate::exec::request::{Cancellation, CommandRequest};
 use crate::exec::result::{ExecutionOutcome, ExecutionReport, LaunchFailure, ProcessExit};
@@ -25,13 +28,19 @@ struct SupervisionFailure {
 }
 
 fn terminate(child: &mut Child) -> Result<(), String> {
+    let mut message = String::new();
+    #[cfg(unix)]
+    {
+        if let Err(error) = signal_process_group(child.id()) {
+            message.push_str(&format!("failed to signal the process group: {error}"));
+        }
+    }
     let kill = child.kill().err().map(|error| error.to_string());
     let wait = child.wait().err().map(|error| error.to_string());
-    if kill.is_none() && wait.is_none() {
-        return Ok(());
-    }
-    let mut message = String::new();
     if let Some(error) = kill {
+        if !message.is_empty() {
+            message.push_str("; ");
+        }
         message.push_str(&format!("failed to kill child: {error}"));
     }
     if let Some(error) = wait {
@@ -40,7 +49,31 @@ fn terminate(child: &mut Child) -> Result<(), String> {
         }
         message.push_str(&format!("failed to reap child: {error}"));
     }
-    Err(message)
+    if message.is_empty() {
+        Ok(())
+    } else {
+        Err(message)
+    }
+}
+
+#[cfg(unix)]
+fn signal_process_group(pid: u32) -> Result<(), String> {
+    // The child was started with process_group(0), so it leads a process
+    // group holding the pgid equal to its pid. Signaling the group stops
+    // the direct child together with any descendants that inherited the
+    // captured output pipes.
+    // Safety: killpg only sends a signal to the process group of a child
+    // this executor spawned; it performs no memory access.
+    let result = unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        // No process remains in the group; cleanup is already complete.
+        return Ok(());
+    }
+    Err(error.to_string())
 }
 
 fn supervision_failure(child: &mut Child, message: String) -> SupervisionFailure {
@@ -249,6 +282,8 @@ impl Executor for ProcessExecutor {
             command.env(key, value.value());
         }
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        command.process_group(0);
 
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -661,6 +696,65 @@ mod tests {
         assert!(child.try_wait().expect("poll should succeed").is_none());
         terminate(&mut child).expect("termination should succeed");
         assert!(child.try_wait().expect("poll should succeed").is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn processes_running_with(marker: &str) -> Vec<u32> {
+        let mut running = Vec::new();
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return running;
+        };
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            if cmdline
+                .windows(marker.len())
+                .any(|window| window == marker.as_bytes())
+            {
+                running.push(pid);
+            }
+        }
+        running
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn timeouts_terminate_the_process_tree_of_the_managed_command() {
+        // `sh` is an explicit test fixture: the shell forks a `sleep`
+        // descendant that inherits the captured output pipes. Killing only
+        // the direct child would leave that pipe open and the executor
+        // blocked until the descendant exits by itself.
+        let executor = ProcessExecutor;
+        let request = CommandRequest::new("sh", test_context())
+            .arg_value("-c")
+            .arg_value("sleep 4949 & wait")
+            .with_timeout(Duration::from_millis(150));
+        let report = executor.run(&request);
+
+        assert_eq!(report.outcome(), &ExecutionOutcome::TimedOut);
+        assert!(report.duration() < Duration::from_secs(5));
+        // A process that received SIGKILL may still appear in /proc while
+        // it is exiting, so wait for the marker to disappear before
+        // judging the cleanup.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if processes_running_with("4949").is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            processes_running_with("4949").is_empty(),
+            "the sleep descendant outlived the command"
+        );
     }
 
     #[test]
