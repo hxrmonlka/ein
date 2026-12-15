@@ -16,7 +16,45 @@ enum Wait {
     Exited(ExitStatus),
     TimedOut,
     Cancelled,
-    Supervision(String),
+    Supervision(SupervisionFailure),
+}
+
+struct SupervisionFailure {
+    message: String,
+    cleanup: Option<String>,
+}
+
+fn terminate(child: &mut Child) -> Result<(), String> {
+    let kill = child.kill().err().map(|error| error.to_string());
+    let wait = child.wait().err().map(|error| error.to_string());
+    if kill.is_none() && wait.is_none() {
+        return Ok(());
+    }
+    let mut message = String::new();
+    if let Some(error) = kill {
+        message.push_str(&format!("failed to kill child: {error}"));
+    }
+    if let Some(error) = wait {
+        if !message.is_empty() {
+            message.push_str("; ");
+        }
+        message.push_str(&format!("failed to reap child: {error}"));
+    }
+    Err(message)
+}
+
+fn supervision_failure(child: &mut Child, message: String) -> SupervisionFailure {
+    let cleanup = terminate(child).err();
+    SupervisionFailure { message, cleanup }
+}
+
+fn supervision_outcome(failure: SupervisionFailure) -> ExecutionOutcome {
+    let mut message = format!("failed to supervise process: {}", failure.message);
+    if let Some(cleanup) = failure.cleanup {
+        message.push_str("; cleanup also failed: ");
+        message.push_str(&cleanup);
+    }
+    ExecutionOutcome::LaunchFailed(LaunchFailure::Other { message })
 }
 
 fn exit_of(status: ExitStatus) -> ProcessExit {
@@ -44,16 +82,11 @@ fn read_output<R: Read + Send + 'static>(pipe: R) -> thread::JoinHandle<Vec<u8>>
     })
 }
 
-fn terminate(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 fn wait(child: &mut Child, deadline: Option<Instant>, cancellation: Option<&Cancellation>) -> Wait {
     if deadline.is_none() && cancellation.is_none() {
         return match child.wait() {
             Ok(status) => Wait::Exited(status),
-            Err(error) => Wait::Supervision(error.to_string()),
+            Err(error) => Wait::Supervision(supervision_failure(child, error.to_string())),
         };
     }
     loop {
@@ -61,20 +94,22 @@ fn wait(child: &mut Child, deadline: Option<Instant>, cancellation: Option<&Canc
             if let Ok(Some(status)) = child.try_wait() {
                 return Wait::Exited(status);
             }
-            terminate(child);
+            let _ = terminate(child);
             return Wait::Cancelled;
         }
         match child.try_wait() {
             Ok(Some(status)) => return Wait::Exited(status),
             Ok(None) => {}
-            Err(error) => return Wait::Supervision(error.to_string()),
+            Err(error) => {
+                return Wait::Supervision(supervision_failure(child, error.to_string()));
+            }
         }
         if let Some(deadline) = deadline {
             if Instant::now() >= deadline {
                 if let Ok(Some(status)) = child.try_wait() {
                     return Wait::Exited(status);
                 }
-                terminate(child);
+                let _ = terminate(child);
                 return Wait::TimedOut;
             }
         }
@@ -249,9 +284,7 @@ impl Executor for ProcessExecutor {
             Wait::Exited(status) => ExecutionOutcome::Completed(exit_of(status)),
             Wait::TimedOut => ExecutionOutcome::TimedOut,
             Wait::Cancelled => ExecutionOutcome::Cancelled,
-            Wait::Supervision(message) => ExecutionOutcome::LaunchFailed(LaunchFailure::Other {
-                message: format!("failed to supervise process: {message}"),
-            }),
+            Wait::Supervision(failure) => supervision_outcome(failure),
         };
         let report = ExecutionReport::new(
             request.summary(),
@@ -584,6 +617,50 @@ mod tests {
         assert_eq!(report.outcome(), &ExecutionOutcome::Cancelled);
         assert!(report.stdout().is_empty());
         assert!(report.duration() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn supervision_failures_preserve_the_original_message() {
+        let outcome = supervision_outcome(SupervisionFailure {
+            message: "waitpid interrupted".to_owned(),
+            cleanup: None,
+        });
+        assert!(matches!(outcome, ExecutionOutcome::LaunchFailed(_)));
+        assert_eq!(outcome.category(), "launch-failed");
+        if let ExecutionOutcome::LaunchFailed(LaunchFailure::Other { message }) = outcome {
+            assert_eq!(message, "failed to supervise process: waitpid interrupted");
+        } else {
+            panic!("expected a launch failure");
+        }
+    }
+
+    #[test]
+    fn supervision_failures_surface_cleanup_errors() {
+        let outcome = supervision_outcome(SupervisionFailure {
+            message: "waitpid interrupted".to_owned(),
+            cleanup: Some("failed to reap child: no child processes".to_owned()),
+        });
+        if let ExecutionOutcome::LaunchFailed(LaunchFailure::Other { message }) = outcome {
+            assert!(message.contains("failed to supervise process: waitpid interrupted"));
+            assert!(message.contains("cleanup also failed"));
+            assert!(message.contains("failed to reap child: no child processes"));
+        } else {
+            panic!("expected a launch failure");
+        }
+    }
+
+    #[test]
+    fn terminate_reaps_a_live_child() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("sleep should spawn");
+
+        assert!(child.try_wait().expect("poll should succeed").is_none());
+        terminate(&mut child).expect("termination should succeed");
+        assert!(child.try_wait().expect("poll should succeed").is_some());
     }
 
     #[test]
