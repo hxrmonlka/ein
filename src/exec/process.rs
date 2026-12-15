@@ -28,32 +28,65 @@ struct SupervisionFailure {
 }
 
 fn terminate(child: &mut Child) -> Result<(), String> {
-    let mut message = String::new();
+    let mut failures = Vec::new();
     #[cfg(unix)]
-    {
-        if let Err(error) = signal_process_group(child.id()) {
-            message.push_str(&format!("failed to signal the process group: {error}"));
-        }
+    if let Err(error) = signal_process_group(child.id()) {
+        failures.push(format!("failed to signal the process group: {error}"));
     }
-    let kill = child.kill().err().map(|error| error.to_string());
-    let wait = child.wait().err().map(|error| error.to_string());
-    if let Some(error) = kill {
-        if !message.is_empty() {
-            message.push_str("; ");
-        }
-        message.push_str(&format!("failed to kill child: {error}"));
+    if let Err(error) = cleanup_child(child) {
+        failures.push(error);
     }
-    if let Some(error) = wait {
-        if !message.is_empty() {
-            message.push_str("; ");
-        }
-        message.push_str(&format!("failed to reap child: {error}"));
-    }
-    if message.is_empty() {
+    if failures.is_empty() {
         Ok(())
     } else {
-        Err(message)
+        Err(failures.join("; "))
     }
+}
+
+fn cleanup_child(child: &mut Child) -> Result<(), String> {
+    match child.try_wait() {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => cleanup_running_child(child),
+        Err(error) => cleanup_unknown_child(child, error),
+    }
+}
+
+fn cleanup_running_child(child: &mut Child) -> Result<(), String> {
+    match child.kill() {
+        Ok(()) => child
+            .wait()
+            .map(|_| ())
+            .map_err(|error| format!("failed to reap child: {error}")),
+        Err(kill_error) => kill_race_disposition(kill_error, child.try_wait()),
+    }
+}
+
+fn kill_race_disposition(
+    kill_error: std::io::Error,
+    recheck: std::io::Result<Option<ExitStatus>>,
+) -> Result<(), String> {
+    match recheck {
+        // The child exited between the inspection and the kill, so the kill
+        // error describes an already-dead process instead of a failed cleanup.
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(format!("failed to kill child: {kill_error}")),
+        Err(error) => Err(format!(
+            "failed to kill child: {kill_error}; failed to inspect the child again: {error}"
+        )),
+    }
+}
+
+fn cleanup_unknown_child(child: &mut Child, error: std::io::Error) -> Result<(), String> {
+    let mut failures = vec![format!("failed to inspect child: {error}")];
+    match child.kill() {
+        Ok(()) => {
+            if let Err(reap_error) = child.wait() {
+                failures.push(format!("failed to reap child: {reap_error}"));
+            }
+        }
+        Err(kill_error) => failures.push(format!("failed to kill child: {kill_error}")),
+    }
+    Err(failures.join("; "))
 }
 
 #[cfg(unix)]
@@ -696,6 +729,47 @@ mod tests {
         assert!(child.try_wait().expect("poll should succeed").is_none());
         terminate(&mut child).expect("termination should succeed");
         assert!(child.try_wait().expect("poll should succeed").is_some());
+        terminate(&mut child).expect("terminating an already-reaped child should stay successful");
+        assert!(child.try_wait().expect("poll should succeed").is_some());
+    }
+
+    fn exited_status() -> ExitStatus {
+        use std::os::unix::process::ExitStatusExt;
+
+        ExitStatus::from_raw(0)
+    }
+
+    #[test]
+    fn kill_errors_after_a_confirmed_exit_are_not_cleanup_failures() {
+        let kill_error = std::io::Error::from_raw_os_error(libc::ESRCH);
+        let disposition = kill_race_disposition(kill_error, Ok(Some(exited_status())));
+
+        assert_eq!(disposition, Ok(()));
+    }
+
+    #[test]
+    fn kill_errors_on_running_children_are_cleanup_failures() {
+        let kill_error = std::io::Error::from_raw_os_error(libc::EPERM);
+        let disposition = kill_race_disposition(kill_error, Ok(None));
+
+        let error =
+            disposition.expect_err("a running child that resisted the kill must be reported");
+        assert!(error.contains("failed to kill child"), "{error}");
+        assert!(error.contains("Operation not permitted"), "{error}");
+    }
+
+    #[test]
+    fn kill_errors_with_failing_reinspections_keep_both_details() {
+        let kill_error = std::io::Error::from_raw_os_error(libc::ESRCH);
+        let recheck = Err(std::io::Error::from_raw_os_error(libc::ECHILD));
+        let disposition = kill_race_disposition(kill_error, recheck);
+
+        let error = disposition.expect_err("both failures must stay visible");
+        assert!(error.contains("failed to kill child"), "{error}");
+        assert!(
+            error.contains("failed to inspect the child again"),
+            "{error}"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -726,16 +800,25 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn sleep_duration_marker(salt: u32) -> String {
+        // The marker doubles as the `sleep` duration and is derived from the
+        // test process id so that leftovers of earlier runs or unrelated
+        // processes can never match the /proc scan.
+        (std::process::id().wrapping_mul(10) + salt).to_string()
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn timeouts_terminate_the_process_tree_of_the_managed_command() {
         // `sh` is an explicit test fixture: the shell forks a `sleep`
         // descendant that inherits the captured output pipes. Killing only
         // the direct child would leave that pipe open and the executor
         // blocked until the descendant exits by itself.
+        let marker = sleep_duration_marker(1);
         let executor = ProcessExecutor;
         let request = CommandRequest::new("sh", test_context())
             .arg_value("-c")
-            .arg_value("sleep 4949 & wait")
+            .arg_value(format!("sleep {marker} & wait"))
             .with_timeout(Duration::from_millis(150));
         let report = executor.run(&request);
 
@@ -746,14 +829,53 @@ mod tests {
         // judging the cleanup.
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
-            if processes_running_with("4949").is_empty() {
+            if processes_running_with(&marker).is_empty() {
                 break;
             }
             thread::sleep(Duration::from_millis(10));
         }
         assert!(
-            processes_running_with("4949").is_empty(),
+            processes_running_with(&marker).is_empty(),
             "the sleep descendant outlived the command"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn terminate_signals_the_group_even_when_the_leader_already_exited() {
+        // `sh` is an explicit test fixture: the shell forks a `sleep`
+        // descendant into its process group and exits without waiting for
+        // it, so cleanup must still reach the group after the direct child
+        // is already gone.
+        let marker = sleep_duration_marker(2);
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!("sleep {marker} & exit 0"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command.process_group(0);
+        let mut child = command.spawn().expect("shell fixture should spawn");
+
+        let status = child.wait().expect("shell fixture should be reaped");
+        assert!(status.success());
+        assert!(
+            !processes_running_with(&marker).is_empty(),
+            "the sleep descendant should still be alive after the shell exited"
+        );
+
+        terminate(&mut child).expect("an already-exited direct child must not fail cleanup");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if processes_running_with(&marker).is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            processes_running_with(&marker).is_empty(),
+            "the sleep descendant outlived the process group signal"
         );
     }
 
