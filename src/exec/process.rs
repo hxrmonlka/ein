@@ -17,8 +17,8 @@ pub struct ProcessExecutor;
 
 enum Wait {
     Exited(ExitStatus),
-    TimedOut,
-    Cancelled,
+    TimedOut { cleanup: Option<String> },
+    Cancelled { cleanup: Option<String> },
     Supervision(SupervisionFailure),
 }
 
@@ -123,6 +123,37 @@ fn supervision_outcome(failure: SupervisionFailure) -> ExecutionOutcome {
     ExecutionOutcome::LaunchFailed(LaunchFailure::Other { message })
 }
 
+fn wait_outcome(waited: Wait) -> (ExecutionOutcome, Option<String>) {
+    match waited {
+        Wait::Exited(status) => (ExecutionOutcome::Completed(exit_of(status)), None),
+        Wait::TimedOut { cleanup } => (ExecutionOutcome::TimedOut, cleanup),
+        Wait::Cancelled { cleanup } => (ExecutionOutcome::Cancelled, cleanup),
+        Wait::Supervision(failure) => (supervision_outcome(failure), None),
+    }
+}
+
+fn report_of(
+    request: &CommandRequest,
+    outcome: ExecutionOutcome,
+    cleanup: Option<String>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    duration: Duration,
+) -> ExecutionReport {
+    let mut report = ExecutionReport::new(
+        request.summary(),
+        *request.context(),
+        outcome,
+        stdout,
+        stderr,
+        duration,
+    );
+    if let Some(error) = cleanup {
+        report.set_cleanup_error(error);
+    }
+    report
+}
+
 fn exit_of(status: ExitStatus) -> ProcessExit {
     #[cfg(unix)]
     {
@@ -190,10 +221,10 @@ fn race_outcome(
         // arrived, so its real exit status wins over the requested outcome.
         Ok(Some(status)) => Wait::Exited(status),
         Ok(None) => {
-            let _ = terminate(child);
+            let cleanup = terminate(child).err();
             match reason {
-                RaceReason::TimedOut => Wait::TimedOut,
-                RaceReason::Cancelled => Wait::Cancelled,
+                RaceReason::TimedOut => Wait::TimedOut { cleanup },
+                RaceReason::Cancelled => Wait::Cancelled { cleanup },
             }
         }
         Err(error) => Wait::Supervision(supervision_failure(child, error.to_string())),
@@ -308,10 +339,10 @@ impl Executor for ProcessExecutor {
             .cancellation()
             .is_some_and(Cancellation::is_cancelled)
         {
-            let report = ExecutionReport::new(
-                request.summary(),
-                *request.context(),
+            let report = report_of(
+                request,
                 ExecutionOutcome::Cancelled,
+                None,
                 Vec::new(),
                 Vec::new(),
                 start.elapsed(),
@@ -338,10 +369,10 @@ impl Executor for ProcessExecutor {
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {
-                let report = ExecutionReport::new(
-                    request.summary(),
-                    *request.context(),
+                let report = report_of(
+                    request,
                     ExecutionOutcome::LaunchFailed(launch_failure_of(&error)),
+                    None,
                     Vec::new(),
                     Vec::new(),
                     start.elapsed(),
@@ -365,20 +396,8 @@ impl Executor for ProcessExecutor {
             .map(|reader| reader.join().unwrap_or_default())
             .unwrap_or_default();
 
-        let outcome = match waited {
-            Wait::Exited(status) => ExecutionOutcome::Completed(exit_of(status)),
-            Wait::TimedOut => ExecutionOutcome::TimedOut,
-            Wait::Cancelled => ExecutionOutcome::Cancelled,
-            Wait::Supervision(failure) => supervision_outcome(failure),
-        };
-        let report = ExecutionReport::new(
-            request.summary(),
-            *request.context(),
-            outcome,
-            stdout,
-            stderr,
-            duration,
-        );
+        let (outcome, cleanup) = wait_outcome(waited);
+        let report = report_of(request, outcome, cleanup, stdout, stderr, duration);
         log_completion(request, report.outcome(), report.duration());
         report
     }
@@ -774,7 +793,7 @@ mod tests {
         let mut timed_out_child = spawn_sleep();
         assert!(matches!(
             race_outcome(&mut timed_out_child, Ok(None), RaceReason::TimedOut),
-            Wait::TimedOut
+            Wait::TimedOut { cleanup: None }
         ));
         assert!(
             timed_out_child
@@ -785,12 +804,114 @@ mod tests {
         let mut cancelled_child = spawn_sleep();
         assert!(matches!(
             race_outcome(&mut cancelled_child, Ok(None), RaceReason::Cancelled),
-            Wait::Cancelled
+            Wait::Cancelled { cleanup: None }
         ));
         assert!(
             cancelled_child
                 .try_wait()
                 .is_ok_and(|state| state.is_some())
+        );
+    }
+
+    #[test]
+    fn timeout_cleanup_failures_are_retained_in_the_report() {
+        let request = CommandRequest::new("sleep", test_context()).arg_value("30");
+        let (outcome, cleanup) = wait_outcome(Wait::TimedOut {
+            cleanup: Some("failed to signal the process group: Operation not permitted".to_owned()),
+        });
+        let report = report_of(
+            &request,
+            outcome,
+            cleanup,
+            Vec::new(),
+            Vec::new(),
+            Duration::from_millis(120),
+        );
+
+        assert_eq!(report.outcome(), &ExecutionOutcome::TimedOut);
+        assert_eq!(report.outcome().category(), "timeout");
+        let description = report
+            .failure_description()
+            .expect("a timed-out command should have a description");
+        assert!(
+            description.contains("'sleep' timed out after 120ms"),
+            "{description}"
+        );
+        assert!(description.contains("cleanup also failed"), "{description}");
+        assert!(
+            description.contains("failed to signal the process group"),
+            "{description}"
+        );
+    }
+
+    #[test]
+    fn timeout_reports_without_cleanup_failures_keep_the_existing_description() {
+        let request = CommandRequest::new("sleep", test_context()).arg_value("30");
+        let (outcome, cleanup) = wait_outcome(Wait::TimedOut { cleanup: None });
+        let report = report_of(
+            &request,
+            outcome,
+            cleanup,
+            Vec::new(),
+            Vec::new(),
+            Duration::from_millis(120),
+        );
+
+        assert_eq!(report.outcome(), &ExecutionOutcome::TimedOut);
+        assert_eq!(
+            report.failure_description().as_deref(),
+            Some("test/process: 'sleep' timed out after 120ms")
+        );
+    }
+
+    #[test]
+    fn cancellation_cleanup_failures_are_retained_in_the_report() {
+        let request = CommandRequest::new("sleep", test_context()).arg_value("30");
+        let (outcome, cleanup) = wait_outcome(Wait::Cancelled {
+            cleanup: Some("failed to reap child: no child processes".to_owned()),
+        });
+        let report = report_of(
+            &request,
+            outcome,
+            cleanup,
+            Vec::new(),
+            Vec::new(),
+            Duration::from_millis(80),
+        );
+
+        assert_eq!(report.outcome(), &ExecutionOutcome::Cancelled);
+        assert_eq!(report.outcome().category(), "cancelled");
+        let description = report
+            .failure_description()
+            .expect("a cancelled command should have a description");
+        assert!(
+            description.contains("'sleep' was cancelled"),
+            "{description}"
+        );
+        assert!(description.contains("cleanup also failed"), "{description}");
+        assert!(
+            description.contains("failed to reap child"),
+            "{description}"
+        );
+    }
+
+    #[test]
+    fn cancellation_reports_without_cleanup_failures_keep_the_existing_description() {
+        let request = CommandRequest::new("sleep", test_context()).arg_value("30");
+        let (outcome, cleanup) = wait_outcome(Wait::Cancelled { cleanup: None });
+        let report = report_of(
+            &request,
+            outcome,
+            cleanup,
+            Vec::new(),
+            Vec::new(),
+            Duration::from_millis(80),
+        );
+
+        assert_eq!(report.outcome(), &ExecutionOutcome::Cancelled);
+        assert_eq!(
+            report.failure_description().as_deref(),
+            Some("test/process: 'sleep' was cancelled")
         );
     }
 

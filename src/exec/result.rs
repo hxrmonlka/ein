@@ -86,6 +86,7 @@ pub struct ExecutionReport {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     duration: Duration,
+    cleanup_error: Option<String>,
 }
 
 impl fmt::Debug for ExecutionReport {
@@ -98,6 +99,7 @@ impl fmt::Debug for ExecutionReport {
             .field("stdout_bytes", &self.stdout.len())
             .field("stderr_bytes", &self.stderr.len())
             .field("duration", &self.duration)
+            .field("cleanup_error", &self.cleanup_error)
             .finish()
     }
 }
@@ -118,7 +120,12 @@ impl ExecutionReport {
             stdout,
             stderr,
             duration,
+            cleanup_error: None,
         }
+    }
+
+    pub(crate) fn set_cleanup_error(&mut self, error: String) {
+        self.cleanup_error = Some(error);
     }
 
     pub fn summary(&self) -> &CommandSummary {
@@ -182,7 +189,12 @@ impl ExecutionReport {
             }
             ExecutionOutcome::Cancelled => format!("'{program}' was cancelled"),
         };
-        Some(format!("{}: {description}", self.context))
+        let mut rendered = format!("{}: {description}", self.context);
+        if let Some(error) = &self.cleanup_error {
+            rendered.push_str("; cleanup also failed: ");
+            rendered.push_str(error);
+        }
+        Some(rendered)
     }
 }
 
@@ -347,6 +359,36 @@ mod tests {
             report.failure_description().as_deref(),
             Some("storage/prepare-storage: 'sleep' failed to launch: exec format error")
         );
+    }
+
+    #[test]
+    fn cleanup_failures_are_appended_to_failure_descriptions() {
+        let mut timed_out = report(ExecutionOutcome::TimedOut);
+        timed_out.set_cleanup_error("failed to signal the process group: boom".to_owned());
+        assert_eq!(
+            timed_out.failure_description().as_deref(),
+            Some(
+                "storage/prepare-storage: 'sleep' timed out after 120ms; cleanup also failed: failed to signal the process group: boom"
+            )
+        );
+
+        let mut cancelled = report(ExecutionOutcome::Cancelled);
+        cancelled.set_cleanup_error("failed to reap child: boom".to_owned());
+        assert_eq!(
+            cancelled.failure_description().as_deref(),
+            Some(
+                "storage/prepare-storage: 'sleep' was cancelled; cleanup also failed: failed to reap child: boom"
+            )
+        );
+    }
+
+    #[test]
+    fn cleanup_errors_do_not_affect_successful_reports() {
+        let mut completed = report(ExecutionOutcome::Completed(ProcessExit::Code(0)));
+        completed.set_cleanup_error("failed to reap child: boom".to_owned());
+
+        assert!(completed.is_success());
+        assert_eq!(completed.failure_description(), None);
     }
 
     #[test]
