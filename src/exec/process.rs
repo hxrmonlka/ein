@@ -77,6 +77,9 @@ fn kill_race_disposition(
 }
 
 fn cleanup_unknown_child(child: &mut Child, error: std::io::Error) -> Result<(), String> {
+    // The inspection error always stays part of the result: without a
+    // successful inspection the executor never learns the real state of
+    // the child, so this path can never be reported as a clean success.
     let mut failures = vec![format!("failed to inspect child: {error}")];
     match child.kill() {
         Ok(()) => {
@@ -84,7 +87,17 @@ fn cleanup_unknown_child(child: &mut Child, error: std::io::Error) -> Result<(),
                 failures.push(format!("failed to reap child: {reap_error}"));
             }
         }
-        Err(kill_error) => failures.push(format!("failed to kill child: {kill_error}")),
+        Err(kill_error) => {
+            // The child may have exited on its own between the failed
+            // inspection and the kill, so re-check before reporting the
+            // kill failure. A child that is confirmed dead is a benign
+            // race rather than a cleanup failure; a child that may still
+            // be running keeps the kill failure and must not be awaited
+            // here, because termination has not been established.
+            if let Err(kill_failure) = kill_race_disposition(kill_error, child.try_wait()) {
+                failures.push(kill_failure);
+            }
+        }
     }
     Err(failures.join("; "))
 }
