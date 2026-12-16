@@ -43,7 +43,30 @@ fn terminate(child: &mut Child) -> Result<(), String> {
     }
 }
 
-fn cleanup_child(child: &mut Child) -> Result<(), String> {
+/// The subset of `Child` operations that cleanup relies on. It exists so
+/// tests can script inspection, kill and reap outcomes instead of racing
+/// real processes; production always runs against a real `Child`.
+trait ChildProcess {
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>>;
+    fn kill(&mut self) -> std::io::Result<()>;
+    fn wait(&mut self) -> std::io::Result<ExitStatus>;
+}
+
+impl ChildProcess for Child {
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        Child::try_wait(self)
+    }
+
+    fn kill(&mut self) -> std::io::Result<()> {
+        Child::kill(self)
+    }
+
+    fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        Child::wait(self)
+    }
+}
+
+fn cleanup_child<C: ChildProcess>(child: &mut C) -> Result<(), String> {
     match child.try_wait() {
         Ok(Some(_)) => Ok(()),
         Ok(None) => cleanup_running_child(child),
@@ -51,7 +74,7 @@ fn cleanup_child(child: &mut Child) -> Result<(), String> {
     }
 }
 
-fn cleanup_running_child(child: &mut Child) -> Result<(), String> {
+fn cleanup_running_child<C: ChildProcess>(child: &mut C) -> Result<(), String> {
     match child.kill() {
         Ok(()) => child
             .wait()
@@ -76,7 +99,10 @@ fn kill_race_disposition(
     }
 }
 
-fn cleanup_unknown_child(child: &mut Child, error: std::io::Error) -> Result<(), String> {
+fn cleanup_unknown_child<C: ChildProcess>(
+    child: &mut C,
+    error: std::io::Error,
+) -> Result<(), String> {
     // The inspection error always stays part of the result: without a
     // successful inspection the executor never learns the real state of
     // the child, so this path can never be reported as a clean success.
@@ -420,6 +446,7 @@ impl Executor for ProcessExecutor {
 mod tests {
     use super::*;
     use crate::exec::request::ExecutionContext;
+    use std::collections::VecDeque;
     use std::fs;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
@@ -948,6 +975,173 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
 
         ExitStatus::from_raw(0)
+    }
+
+    /// A child that replays scripted inspection, kill and reap outcomes so
+    /// the cleanup paths can be exercised without racing real processes.
+    #[derive(Default)]
+    struct ScriptedChild {
+        inspects: VecDeque<std::io::Result<Option<ExitStatus>>>,
+        kills: VecDeque<std::io::Result<()>>,
+        reaps: VecDeque<std::io::Result<ExitStatus>>,
+        kill_attempts: usize,
+        reap_attempts: usize,
+    }
+
+    impl ScriptedChild {
+        fn inspecting(mut self, result: std::io::Result<Option<ExitStatus>>) -> Self {
+            self.inspects.push_back(result);
+            self
+        }
+
+        fn killing(mut self, result: std::io::Result<()>) -> Self {
+            self.kills.push_back(result);
+            self
+        }
+
+        fn reaping(mut self, result: std::io::Result<ExitStatus>) -> Self {
+            self.reaps.push_back(result);
+            self
+        }
+    }
+
+    impl ChildProcess for ScriptedChild {
+        fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+            self.inspects
+                .pop_front()
+                .expect("the script should provide an inspection result")
+        }
+
+        fn kill(&mut self) -> std::io::Result<()> {
+            self.kill_attempts += 1;
+            self.kills
+                .pop_front()
+                .expect("the script should provide a kill result")
+        }
+
+        fn wait(&mut self) -> std::io::Result<ExitStatus> {
+            self.reap_attempts += 1;
+            self.reaps
+                .pop_front()
+                .expect("the script should provide a reap result")
+        }
+    }
+
+    fn inspection_error() -> std::io::Error {
+        std::io::Error::from_raw_os_error(libc::EIO)
+    }
+
+    fn unconfirmed_kill_error() -> std::io::Error {
+        std::io::Error::from_raw_os_error(libc::ESRCH)
+    }
+
+    #[test]
+    fn kill_failures_after_failed_inspections_are_benign_when_the_child_exited() {
+        // Inspection fails, the kill misses because the child exited on
+        // its own in between, and the reinspection confirms the exit.
+        let mut child = ScriptedChild::default()
+            .inspecting(Err(inspection_error()))
+            .killing(Err(unconfirmed_kill_error()))
+            .inspecting(Ok(Some(exited_status())));
+
+        let result = cleanup_child(&mut child);
+
+        let error = result.expect_err("a failed inspection can never be a clean success");
+        assert!(error.contains("failed to inspect child"), "{error}");
+        assert!(error.contains("Input/output error"), "{error}");
+        assert!(
+            !error.contains("failed to kill child"),
+            "a kill failure against a confirmed exit is a benign race: {error}"
+        );
+        assert_eq!(child.kill_attempts, 1);
+        assert_eq!(
+            child.reap_attempts, 0,
+            "a confirmed exit must not be reaped again"
+        );
+    }
+
+    #[test]
+    fn kill_failures_after_failed_inspections_stay_reported_while_the_child_runs() {
+        // Inspection fails, the kill misses, and the reinspection still
+        // sees a running child: termination is unconfirmed, so the kill
+        // failure must remain visible and cleanup must not block on it.
+        let mut child = ScriptedChild::default()
+            .inspecting(Err(inspection_error()))
+            .killing(Err(unconfirmed_kill_error()))
+            .inspecting(Ok(None));
+
+        let result = cleanup_child(&mut child);
+
+        let error = result.expect_err("the inspection failure must be preserved");
+        assert!(error.contains("failed to inspect child"), "{error}");
+        assert!(
+            error.contains("failed to kill child"),
+            "a child that may still be running keeps the kill failure: {error}"
+        );
+        assert!(error.contains("No such process"), "{error}");
+        assert_eq!(child.kill_attempts, 1);
+        assert_eq!(
+            child.reap_attempts, 0,
+            "cleanup must not wait on a child whose termination is unconfirmed"
+        );
+    }
+
+    #[test]
+    fn failed_reinspections_after_failed_kills_keep_every_failure() {
+        // Inspection fails, the kill misses, and even the reinspection
+        // fails: all three diagnostics must survive without claiming that
+        // the child was terminated.
+        let mut child = ScriptedChild::default()
+            .inspecting(Err(inspection_error()))
+            .killing(Err(unconfirmed_kill_error()))
+            .inspecting(Err(std::io::Error::from_raw_os_error(libc::ECHILD)));
+
+        let result = cleanup_child(&mut child);
+
+        let error = result.expect_err("every failure must stay visible");
+        assert!(error.contains("failed to inspect child"), "{error}");
+        assert!(error.contains("failed to kill child"), "{error}");
+        assert!(
+            error.contains("failed to inspect the child again"),
+            "{error}"
+        );
+        assert_eq!(child.kill_attempts, 1);
+        assert_eq!(
+            child.reap_attempts, 0,
+            "cleanup must not wait on a child whose termination is unconfirmed"
+        );
+    }
+
+    #[test]
+    fn successful_kills_after_failed_inspections_reap_without_extra_diagnostics() {
+        let mut child = ScriptedChild::default()
+            .inspecting(Err(inspection_error()))
+            .killing(Ok(()))
+            .reaping(Ok(exited_status()));
+
+        let result = cleanup_child(&mut child);
+
+        let error = result.expect_err("only the inspection failure remains");
+        assert_eq!(
+            error,
+            format!("failed to inspect child: {}", inspection_error())
+        );
+        assert_eq!(child.reap_attempts, 1, "a killed child must be reaped");
+    }
+
+    #[test]
+    fn reap_failures_after_successful_kills_stay_retained() {
+        let mut child = ScriptedChild::default()
+            .inspecting(Err(inspection_error()))
+            .killing(Ok(()))
+            .reaping(Err(std::io::Error::from_raw_os_error(libc::ECHILD)));
+
+        let result = cleanup_child(&mut child);
+
+        let error = result.expect_err("the inspection failure must stay reported");
+        assert!(error.contains("failed to inspect child"), "{error}");
+        assert!(error.contains("failed to reap child"), "{error}");
+        assert_eq!(child.reap_attempts, 1);
     }
 
     #[test]
