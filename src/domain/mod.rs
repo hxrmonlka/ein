@@ -1,6 +1,7 @@
 pub mod approval;
 pub mod environment;
 pub mod host;
+pub mod inventory;
 pub mod plan;
 pub mod readiness;
 pub mod stage;
