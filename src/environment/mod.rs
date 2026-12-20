@@ -6,11 +6,13 @@ use crate::domain::environment::{
     Architecture, EnvironmentFacts, EnvironmentReport, Observation, OsRelease, ToolStatus,
     UserIdentity,
 };
+use crate::domain::readiness::ReadinessReport;
 use crate::exec::{CommandRequest, ExecutionContext, Executor};
 
 use probe::{Presence, SystemProbe};
 
 mod classify;
+mod doctor;
 
 const OS_RELEASE_PATH: &str = "/etc/os-release";
 const NIXOS_SENTINEL_PATH: &str = "/etc/NIXOS";
@@ -60,6 +62,16 @@ impl<'a> EnvironmentManager<'a> {
         let (classification, evidence) = classify::classify(&signals);
         let facts = self.facts(&signals);
         EnvironmentReport::new(facts, classification, evidence)
+    }
+
+    /// Evaluates deployment readiness: dependencies, permissions and
+    /// how confident the classification is. Doctor reports findings
+    /// with severities and never repairs anything.
+    pub fn doctor(&self, root_filesystem: &Observation<String>) -> ReadinessReport {
+        let signals = self.collect(root_filesystem);
+        let (classification, _) = classify::classify(&signals);
+        let lsblk = self.probe_tool("lsblk", &["--version"]);
+        doctor::evaluate(&classification, &signals.nix, &lsblk, self.probe.user_id())
     }
 
     fn collect(&self, root_filesystem: &Observation<String>) -> CollectedSignals {
@@ -536,6 +548,113 @@ mod tests {
             nix.detail().contains("'nix' exited with status 1"),
             "{}",
             nix.detail()
+        );
+    }
+
+    #[test]
+    fn doctor_reports_missing_dependencies_and_permissions() {
+        let probe = non_nixos_probe("void").uid(Some(1000));
+        let executor = executor_without_nix();
+        executor.plan(PlannedOutcome::launch_failed(LaunchFailure::NotFound));
+        let manager = EnvironmentManager::new(&executor, &probe);
+        let readiness = manager.doctor(&Observation::detected("ext4".to_owned()));
+
+        assert!(!readiness.is_ready());
+        let nix_item = readiness
+            .items()
+            .iter()
+            .find(|item| item.area() == "nix")
+            .expect("nix item");
+        assert_eq!(nix_item.severity().as_str(), "blocking");
+        let lsblk_item = readiness
+            .items()
+            .iter()
+            .find(|item| item.area() == "lsblk")
+            .expect("lsblk item");
+        assert_eq!(lsblk_item.severity().as_str(), "warning");
+        let permissions_item = readiness
+            .items()
+            .iter()
+            .find(|item| item.area() == "permissions")
+            .expect("permissions item");
+        assert_eq!(permissions_item.severity().as_str(), "ok");
+        let classification_item = readiness
+            .items()
+            .iter()
+            .find(|item| item.area() == "classification")
+            .expect("classification item");
+        assert_eq!(classification_item.severity().as_str(), "ok");
+    }
+
+    #[test]
+    fn doctor_reports_missing_root_on_nixos_environments() {
+        let probe = installed_probe().uid(Some(1000));
+        let executor = executor_with_nix();
+        executor.plan(PlannedOutcome::success().stdout("lsblk 2.39\n"));
+        let manager = EnvironmentManager::new(&executor, &probe);
+        let readiness = manager.doctor(&Observation::detected("ext4".to_owned()));
+
+        let permissions_item = readiness
+            .items()
+            .iter()
+            .find(|item| item.area() == "permissions")
+            .expect("permissions item");
+        assert_eq!(permissions_item.severity().as_str(), "blocking");
+        assert!(!readiness.is_ready());
+    }
+
+    #[test]
+    fn doctor_flags_inconclusive_classifications_as_unsupported() {
+        let probe = FixtureProbe::default().uid(Some(0));
+        let executor = executor_with_nix();
+        executor.plan(PlannedOutcome::success().stdout("lsblk 2.39\n"));
+        let manager = EnvironmentManager::new(&executor, &probe);
+        let readiness = manager.doctor(&Observation::detected("ext4".to_owned()));
+
+        let classification_item = readiness
+            .items()
+            .iter()
+            .find(|item| item.area() == "classification")
+            .expect("classification item");
+        assert_eq!(classification_item.severity().as_str(), "unsupported");
+        assert!(!readiness.is_ready());
+    }
+
+    #[test]
+    fn doctor_requires_lsblk_on_installer_environments() {
+        let probe = installer_probe().uid(Some(0));
+        let executor = executor_with_nix();
+        executor.plan(PlannedOutcome::launch_failed(LaunchFailure::NotFound));
+        let manager = EnvironmentManager::new(&executor, &probe);
+        let readiness = manager.doctor(&Observation::detected("tmpfs".to_owned()));
+
+        let lsblk_item = readiness
+            .items()
+            .iter()
+            .find(|item| item.area() == "lsblk")
+            .expect("lsblk item");
+        assert_eq!(lsblk_item.severity().as_str(), "blocking");
+    }
+
+    #[test]
+    fn doctor_uses_fake_execution_only() {
+        let probe = installer_probe().uid(Some(0));
+        let executor = executor_with_nix();
+        executor.plan(PlannedOutcome::success().stdout("lsblk 2.39\n"));
+        let manager = EnvironmentManager::new(&executor, &probe);
+        manager.doctor(&Observation::detected("tmpfs".to_owned()));
+
+        let requests = executor.requests();
+        assert_eq!(requests.len(), 2, "doctor probes nix and lsblk");
+        assert_eq!(requests[0].program(), "nix");
+        assert_eq!(requests[1].program(), "lsblk");
+        assert_eq!(
+            requests[1]
+                .arguments()
+                .iter()
+                .map(|argument| argument.value())
+                .collect::<Vec<_>>(),
+            ["--version"]
         );
     }
 
