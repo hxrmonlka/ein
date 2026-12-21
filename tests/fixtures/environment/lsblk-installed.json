@@ -1,0 +1,10 @@
+{
+   "blockdevices": [
+      {"name":"nvme0n1", "path":"/dev/nvme0n1", "type":"disk", "size":1000204886016, "fstype":null, "label":null, "uuid":null, "partuuid":null, "partlabel":null, "pkname":null, "mountpoints":[null],
+         "children": [
+            {"name":"nvme0n1p1", "path":"/dev/nvme0n1p1", "type":"part", "size":1073741824, "fstype":"vfat", "label":"BOOT", "uuid":"ABCD-EF01", "partuuid":"aaaa1111-2222-3333-4444-555566667777", "partlabel":"ESP", "pkname":"nvme0n1", "mountpoints":["/boot"]},
+            {"name":"nvme0n1p2", "path":"/dev/nvme0n1p2", "type":"part", "size":998126985216, "fstype":"btrfs", "label":"nixos", "uuid":"abcdef01-2345-6789-abcd-ef0123456789", "partuuid":"bbbb2222-3333-4444-5555-666677778888", "partlabel":"root", "pkname":"nvme0n1", "mountpoints":["/"]}
+         ]
+      }
+   ]
+}

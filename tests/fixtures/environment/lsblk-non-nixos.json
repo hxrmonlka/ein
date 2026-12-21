@@ -1,0 +1,10 @@
+{
+   "blockdevices": [
+      {"name":"vda", "path":"/dev/vda", "type":"disk", "size":21474836480, "fstype":null, "label":null, "uuid":null, "partuuid":null, "partlabel":null, "pkname":null, "mountpoints":[null],
+         "children": [
+            {"name":"vda1", "path":"/dev/vda1", "type":"part", "size":21473772544, "fstype":"ext4", "label":null, "uuid":"1234abcd-00-11-22", "partuuid":"cccc3333-4444-5555-6666-777788889999", "partlabel":null, "pkname":"vda", "mountpoints":["/"]}
+         ]
+      },
+      {"name":"zram0", "path":"/dev/zram0", "type":"disk", "size":4294967296, "fstype":null, "label":null, "uuid":null, "partuuid":null, "partlabel":null, "pkname":null, "mountpoints":["[SWAP]"]}
+   ]
+}

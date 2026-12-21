@@ -1,0 +1,12 @@
+{
+   "blockdevices": [
+      {"name":"sdz", "path":"/dev/sdz", "type":"disk", "size":4294967296, "fstype":null, "label":null, "uuid":null, "partuuid":null, "partlabel":null, "pkname":null, "mountpoints":[
+         null
+      ],
+         "children": [
+            {"name":"sdz1", "path":"/dev/sdz1", "type":"part", "size":209715200, "fstype":"vfat", "label":"NIXOS-BOOT", "uuid":"ABCD-1234", "partuuid":"11112222-3333-4444-5555-666677778888", "partlabel":"ESP", "pkname":"sdz", "mountpoints":["/mnt/boot"]},
+            {"name":"sdz2", "path":"/dev/sdz2", "type":"part", "size":4084350976, "fstype":"iso9660", "label":"NIXOS_ISO", "uuid":"2025-05-01-00-00-00-00", "partuuid":null, "partlabel":null, "pkname":"sdz", "mountpoints":["/iso"]}
+         ]
+      }
+   ]
+}
