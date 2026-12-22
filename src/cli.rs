@@ -15,6 +15,19 @@ pub struct Cli {
 pub enum Subcommands {
     #[command(about = "Print the version of ein")]
     Version,
+    #[command(about = "Discover the running environment and read-only storage")]
+    Environment {
+        #[command(subcommand)]
+        command: EnvironmentCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum EnvironmentCommand {
+    #[command(about = "Report environment facts, classification and storage inventory")]
+    Inspect,
+    #[command(about = "Check dependencies, permissions and classification readiness")]
+    Doctor,
 }
 
 #[cfg(test)]
@@ -41,5 +54,42 @@ mod tests {
             error.kind(),
             clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
         );
+    }
+
+    #[test]
+    fn parses_environment_inspect() {
+        let cli = Cli::try_parse_from(["ein", "environment", "inspect"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Subcommands::Environment {
+                command: EnvironmentCommand::Inspect
+            }
+        ));
+    }
+
+    #[test]
+    fn parses_environment_doctor() {
+        let cli = Cli::try_parse_from(["ein", "environment", "doctor"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Subcommands::Environment {
+                command: EnvironmentCommand::Doctor
+            }
+        ));
+    }
+
+    #[test]
+    fn environment_without_a_subcommand_requests_help() {
+        let error = Cli::try_parse_from(["ein", "environment"]).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+        );
+    }
+
+    #[test]
+    fn unknown_environment_subcommands_are_rejected() {
+        let error = Cli::try_parse_from(["ein", "environment", "repair"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::InvalidSubcommand);
     }
 }
